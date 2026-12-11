@@ -10,6 +10,7 @@ use axum::{
     Json, Router,
 };
 use ckb_explorer_core::cache::CacheStore;
+use ckb_explorer_core::external::RpcClient as _;
 use serde_json::{Map, Value};
 
 fn e2(code: i64, title: &str, detail: &str, status: u16) -> Response {
@@ -113,11 +114,11 @@ async fn das_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             out.insert(a.clone(), Value::String(v));
             continue;
         }
-        if a.starts_with("ckb1") || a.starts_with("ckt1") || a.starts_with("0x") {
+        if a.starts_with("ckb1") || a.starts_with("ckt1") {
             let name = s.das.query_account(a).await.unwrap_or(Value::Null);
             let name_str = name.as_str().map(|x| x.to_string()).unwrap_or_default();
             s.cache.set(a, &name_str, 3600).await;
-            out.insert(a.clone(), if name.is_null() { Value::Null } else { name });
+            out.insert(a.clone(), Value::String(name_str));
         }
     }
     json(Value::Object(out))
@@ -133,6 +134,7 @@ async fn btc_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         })
         .unwrap_or_default();
     let mut out = Map::new();
+    let mut any_ok = false;
     for t in &txids {
         if let Some(v) = s.cache.get(t).await {
             if let Ok(parsed) = serde_json::from_str::<Value>(&v) {
@@ -142,20 +144,27 @@ async fn btc_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         }
         match s
             .btc
-            .call("getrawtransaction", serde_json::json!([t, true]))
+            .call("getrawtransaction", serde_json::json!([t, 2]))
             .await
         {
             Ok(v) if !v.is_null() => {
+                any_ok = true;
                 s.cache.set(t, &v.to_string(), 600).await;
                 out.insert(t.clone(), v);
             }
-            _ => {}
+            Ok(_) => {
+                any_ok = true;
+            }
+            Err(_) => {}
         }
     }
-    if out.is_empty() && !txids.is_empty() {
-        // Legacy rescues RPC errors with {} + 404; empty success also yields {} here only when RPC unavailable.
-        // Keep 200 with {} when mock returns nulls in tests by checking pool-less fake path: return {} 200.
-        return json(serde_json::json!({}));
+    if !any_ok && !txids.is_empty() {
+        // Legacy: rescue StandardError -> render json: {}, status: :not_found
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({})),
+        )
+            .into_response();
     }
     json(Value::Object(out))
 }
@@ -951,7 +960,8 @@ async fn cota_token_claimed(
     let token_index = ids.1.parse::<i64>().unwrap_or(0);
     match s.cota.call("is_claimed", serde_json::json!({"cota_id": ids.0, "lock_script": lock_script, "token_index": format!("0x{token_index:x}")})).await {
         Ok(v) if v != serde_json::json!({}) => json(v),
-        _ => json(serde_json::json!({"claimed": false})),
+        Ok(_) => json(serde_json::json!({"claimed": false})),
+        Err(e) => e2(500, "Internal Server Error", &e, 500),
     }
 }
 async fn cota_token_sender(
@@ -966,7 +976,8 @@ async fn cota_token_sender(
     let token_index = ids.1.parse::<i64>().unwrap_or(0);
     match s.cota.call("get_cota_nft_sender", serde_json::json!({"cota_id": ids.0, "lock_script": lock_script, "token_index": format!("0x{token_index:x}")})).await {
         Ok(v) if v != serde_json::json!({}) => json(v),
-        _ => json(serde_json::json!({"sender": Value::Null})),
+        Ok(_) => json(serde_json::json!({"sender": Value::Null})),
+        Err(e) => e2(500, "Internal Server Error", &e, 500),
     }
 }
 async fn cota_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
@@ -983,7 +994,7 @@ async fn cota_issuer_show(State(s): State<AppState>, Path(id): Path<String>) -> 
         .await
     {
         Ok(v) => json(v),
-        Err(_) => json(serde_json::json!({})),
+        Err(e) => e2(500, "Internal Server Error", &e, 500),
     }
 }
 async fn coll_item_transfers(
@@ -1028,9 +1039,7 @@ async fn cota_issuer_minted(
             "data": v.get("nfts").cloned().unwrap_or(Value::Null),
             "pagination": {"total": v.get("total").cloned().unwrap_or(Value::Null), "page_size": v.get("page_size").cloned().unwrap_or(Value::Null)}
         })),
-        Err(_) => json(
-            serde_json::json!({"data": Value::Null, "pagination": {"total": Value::Null, "page_size": Value::Null}}),
-        ),
+        Err(e) => e2(500, "Internal Server Error", &e, 500),
     }
 }
 
@@ -1727,24 +1736,87 @@ async fn fiber_peer_show(State(s): State<AppState>, Path(id): Path<String>) -> R
     }
 }
 async fn fiber_peer_create(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
-    let peer_id = body.get("peer_id").and_then(|v| v.as_str()).unwrap_or("");
-    let addr = body.get("address").and_then(|v| v.as_str()).unwrap_or("");
-    if peer_id.is_empty() || addr.is_empty() {
+    // Mirror PeersController#test_connection + #create:
+    // probe the *submitted* rpc_listening_addr with list_channels; failure -> 2010/404.
+    // On success: find-or-initialize by peer_id, merge rpc addrs (uniq), save, 204.
+    // (Async FiberDetectWorker sync is Phase 4; enqueueing it here is out of scope.)
+    let peer_id = body
+        .get("peer_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let name_v = body.get("name").cloned().unwrap_or(Value::Null);
+    let raw_addr = body
+        .get("rpc_listening_addr")
+        .or_else(|| body.get("address"));
+    let addrs: Vec<String> = match raw_addr {
+        Some(Value::String(x)) => vec![x.clone()],
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|y| y.to_string()))
+            .collect(),
+        _ => vec![],
+    };
+    if peer_id.is_empty() || addrs.len() != 1 {
         return e2(
             2010,
             "fiber peer params invalid",
-            "peer_id and address are required",
+            "peer_id and a single rpc_listening_addr are required",
             404,
         );
     }
-    let _ = s
-        .fiber
-        .call("connect_peer", serde_json::json!([addr]))
-        .await;
-    if let Some(p) = &s.pool {
-        let _ = sqlx::query("INSERT INTO fiber_peers (peer_id, rpc_listening_addr, created_at, updated_at) VALUES ($1,$2,now(),now()) ON CONFLICT DO NOTHING").bind(peer_id).bind(addr).execute(p).await;
+    let endpoint = addrs[0].clone();
+    let probe = ckb_explorer_core::external::HttpExternal::with_url(endpoint.clone());
+    if let Err(e) = probe
+        .call("list_channels", serde_json::json!([{"peer_id": null}]))
+        .await
+    {
+        return e2(2010, "fiber peer params invalid", &e, 404);
     }
-    json(serde_json::json!({"peer_id": peer_id, "address": addr}))
+    if let Some(p) = &s.pool {
+        let existing = one_bound(
+            &s,
+            "SELECT * FROM fiber_peers WHERE peer_id = $1 LIMIT 1",
+            &[txt(&peer_id)],
+        )
+        .await;
+        let mut merged: Vec<String> = Vec::new();
+        if let Some(ex) = &existing {
+            if let Some(Value::Array(arr)) = ex.get("rpc_listening_addr") {
+                for x in arr {
+                    if let Some(st) = x.as_str() {
+                        if !merged.contains(&st.to_string()) {
+                            merged.push(st.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for a in &addrs {
+            if !merged.contains(a) {
+                merged.push(a.clone());
+            }
+        }
+        let result = match &existing {
+            Some(ex) => {
+                let rid: i64 = get_str(ex, "id").parse().unwrap_or(-1);
+                sqlx::query("UPDATE fiber_peers SET name = $1, rpc_listening_addr = $2, updated_at = now() WHERE id = $3")
+                    .bind(name_v.as_str().map(|x| x.to_string()))
+                    .bind(&merged)
+                    .bind(rid)
+                    .execute(p).await
+            }
+            None => sqlx::query("INSERT INTO fiber_peers (name, peer_id, rpc_listening_addr, created_at, updated_at) VALUES ($1,$2,$3,now(),now())")
+                .bind(name_v.as_str().map(|x| x.to_string()))
+                .bind(&peer_id)
+                .bind(&merged)
+                .execute(p).await,
+        };
+        if let Err(e) = result {
+            return e2(2010, "fiber peer params invalid", &e.to_string(), 404);
+        }
+    }
+    (axum::http::StatusCode::NO_CONTENT, "").into_response()
 }
 async fn fiber_channel_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     match one_bound(

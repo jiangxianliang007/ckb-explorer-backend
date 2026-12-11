@@ -96,4 +96,20 @@ VALUES (1, 1, ARRAY['udt_name'], true, decode('020202020202020202020202020202020
 UPDATE fiber_graph_channels SET channel_outpoint = 'outpoint-seed-1', node1 = 'node-seed-1', node2 = 'node-seed-2', chain_hash = '0x00', capacity = 100, created_timestamp = 1700000000 WHERE id = 1;
 INSERT INTO fiber_udt_cfg_infos (id, fiber_graph_node_id, udt_id, auto_accept_amount, created_at, updated_at) VALUES (1, 1, 1, 100, now(), now());
 INSERT INTO bitcoin_transfers (id, bitcoin_transaction_id, ckb_transaction_id, cell_output_id, lock_type, created_at, updated_at) VALUES (1, 1, 1, 1, 0, now(), now());
+
+SELECT setval('fiber_peers_id_seq', (SELECT max(id) FROM fiber_peers));
+SELECT setval('users_id_seq', (SELECT max(id) FROM users));
+SELECT setval('portfolios_id_seq', (SELECT max(id) FROM portfolios));
+SELECT setval('udt_verifications_id_seq', (SELECT max(id) FROM udt_verifications));
+SELECT setval('addresses_id_seq', (SELECT max(id) FROM addresses));
+SELECT setval('blocks_id_seq', (SELECT max(id) FROM blocks));
+SELECT setval('ckb_transactions_id_seq', (SELECT max(id) FROM ckb_transactions));
+SELECT setval('cell_outputs_id_seq', (SELECT max(id) FROM cell_outputs));
+SELECT setval('cell_inputs_id_seq', (SELECT max(id) FROM cell_inputs));
+SELECT setval('lock_scripts_id_seq', (SELECT max(id) FROM lock_scripts));
+SELECT setval('type_scripts_id_seq', (SELECT max(id) FROM type_scripts));
+SELECT setval('udts_id_seq', (SELECT max(id) FROM udts));
+SELECT setval('contracts_id_seq', (SELECT max(id) FROM contracts));
+SELECT setval('token_collections_id_seq', (SELECT max(id) FROM token_collections));
+SELECT setval('token_items_id_seq', (SELECT max(id) FROM token_items));
 COMMIT;

@@ -12,7 +12,7 @@ use ckb_explorer_core::external::{HttpExternal, Mailer};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
-use wiremock::matchers::{body_string_contains, method, path, path_regex};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Default)]
@@ -97,11 +97,22 @@ async fn all_routes_against_seeded_pg() {
         .expect("connect pg");
 
     let das_server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/account/.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"account":"seed.test"})))
+    Mock::given(method("POST"))
+        .and(path("/reverse/record"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"err_no":0,"data":{"account":"seed.test"}})),
+        )
         .mount(&das_server)
         .await;
+    let das_addr = {
+        let mut payload: Vec<u8> = vec![0x00, 0x02];
+        payload.extend_from_slice(&[0x11u8; 32]);
+        payload.push(0x05);
+        payload.extend_from_slice(&[0x22u8; 20]);
+        payload.extend_from_slice(&[0x33u8; 20]);
+        ckb_explorer_core::external::bech32_encode("ckb", &payload).expect("das address")
+    };
     let btc_server = rpc_server(json!({"txid":"abc123","vin":[]})).await;
     let cota_server = {
         let s = MockServer::start().await;
@@ -403,7 +414,7 @@ async fn all_routes_against_seeded_pg() {
             v2(
                 "POST",
                 "/api/v2/das_accounts",
-                Some(&format!(r#"{{"addresses":["{SEED_ADDR}"]}}"#)),
+                Some(&format!(r#"{{"addresses":["{das_addr}"]}}"#)),
                 None,
             ),
         )
@@ -439,12 +450,15 @@ async fn all_routes_against_seeded_pg() {
             v2(
                 "POST",
                 "/api/v2/fiber/peers",
-                Some(r#"{"peer_id":"new-peer","address":"127.0.0.1:8227"}"#),
+                Some(&format!(
+                    r#"{{"peer_id":"new-peer","rpc_listening_addr":"{}"}}"#,
+                    fiber_server.uri()
+                )),
                 None,
             ),
         )
         .await;
-        check("POST fiber peers", s, StatusCode::OK, &body);
+        check("POST fiber peers", s, StatusCode::NO_CONTENT, &body);
     }
     // Portfolio (JWT)
     for uri in [
@@ -462,7 +476,7 @@ async fn all_routes_against_seeded_pg() {
             v2(
                 "POST",
                 "/api/v2/portfolio/addresses",
-                Some(&format!(r#"{{"addresses":["{SEED_ADDR}"]}}"#)),
+                Some(&format!(r#"{{"addresses":["{das_addr}"]}}"#)),
                 Some(&jwt),
             ),
         )

@@ -1552,23 +1552,20 @@ async fn udt_show_h(s: AppState, id: String, kind: &str) -> Response {
     match find_udt(&s, &id).await {
         Some(r) => {
             let mut attrs = udt_attrs(&r);
-            // SSRI: enrich name/symbol/decimal/icon via SsriIndexer-equivalent RPC when ssri_contract exists.
+            // SSRI outpoint is DB-derived in Rails (Udt#ssri_contract_outpoint); SsriIndexer RPC is worker-only.
             if crate::shaping::enum_name("udt_type", r.get("udt_type").unwrap_or(&Value::Null))
                 .map(|v| v.as_str() == Some("ssri"))
                 .unwrap_or(false)
             {
-                if let Some(sc) = one_bound(&s, "SELECT * FROM ssri_contracts WHERE contract_id IN (SELECT id FROM contracts WHERE type_hash = $1) LIMIT 1", &[txt(&id)]).await {
-                    let _ = sc;
-                    if let Some(op) = one_bound(&s, "SELECT cdop.tx_hash, cdop.cell_index FROM ssri_contracts sc JOIN contracts ct ON ct.id = sc.contract_id JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = ct.id WHERE sc.contract_id IS NOT NULL LIMIT 1", &[]).await {
-                        let script = serde_json::json!({"args": r.get("args").cloned().unwrap_or(Value::Null), "code_hash": r.get("code_hash").cloned().unwrap_or(Value::Null), "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null)});
-                        if let Ok(fields) = s.ssri.fetch_udt_fields(&get_str(&op, "tx_hash"), get_str(&op, "cell_index").parse().unwrap_or(0), script).await {
-                            if let Value::Object(ref mut m) = attrs {
-                                m.insert("ssri_contract_outpoint".into(), serde_json::json!({"tx_hash": get_str(&op, "tx_hash"), "index": get_str(&op, "cell_index")}));
-                                if let Some(name) = fields.get("name") { if !name.as_str().unwrap_or("").is_empty() { m.insert("full_name".into(), name.clone()); } }
-                                if let Some(sym) = fields.get("symbol") { if !sym.as_str().unwrap_or("").is_empty() { m.insert("symbol".into(), sym.clone()); } }
-                                if let Some(dec) = fields.get("decimal") { m.insert("decimal".into(), Value::String(dec.to_string())); }
-                                if let Some(icon) = fields.get("icon") { if !icon.as_str().unwrap_or("").is_empty() { m.insert("icon_file".into(), icon.clone()); } }
-                            }
+                let code_hex = get_str(&r, "code_hash")
+                    .trim_start_matches("0x")
+                    .to_string();
+                let ht = get_str(&r, "hash_type");
+                if let Some(sc) = one_bound(&s, "SELECT sc.contract_id, ct.deployed_cell_output_id FROM ssri_contracts sc JOIN contracts ct ON ct.id = sc.contract_id WHERE encode(sc.code_hash,'hex') = $1 AND sc.hash_type = $2 LIMIT 1", &[txt(&code_hex), txt(&ht)]).await {
+                    let cell_id: i64 = get_str(&sc, "deployed_cell_output_id").parse().unwrap_or(-1);
+                    if let Some(cell) = one_bound(&s, "SELECT tx_hash, cell_index FROM cell_outputs WHERE id = $1 LIMIT 1", &[int(cell_id)]).await {
+                        if let Value::Object(ref mut mm) = attrs {
+                            mm.insert("ssri_contract_outpoint".into(), serde_json::json!({"tx_hash": cell.get("tx_hash").cloned().unwrap_or(Value::Null), "cell_index": cell.get("cell_index").cloned().unwrap_or(Value::Null)}));
                         }
                     }
                 }

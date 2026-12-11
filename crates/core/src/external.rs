@@ -49,19 +49,6 @@ impl HttpExternal {
             client: reqwest::Client::new(),
         }
     }
-    async fn get_json(&self, path: &str) -> Result<Value, String> {
-        let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
-        self.client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())
-    }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         let resp: Value = self
             .client
@@ -90,7 +77,40 @@ impl CotaClient for HttpExternal {
 #[async_trait]
 impl DasClient for HttpExternal {
     async fn query_account(&self, a: &str) -> Result<Value, String> {
-        self.get_json(&format!("/account/{}", a)).await
+        // Mirror DasIndexerService#reverse_record: algo byte 0x05 in script args,
+        // manager lock = last 20 bytes of args; POST /reverse/record.
+        let Some(args) = script_args_from_address(a) else {
+            return Ok(json!(""));
+        };
+        if args.first() != Some(&0x05) || args.len() < 20 {
+            return Ok(json!(""));
+        }
+        let manager = &args[args.len() - 20..];
+        let key = format!("0x{}", hex::encode(manager));
+        let url = format!("{}/reverse/record", self.base_url.trim_end_matches('/'));
+        let resp: Value = match self
+            .client
+            .post(&url)
+            .json(
+                &json!({"type":"blockchain","key_info":{"coin_type":"","chain_id":"1","key":key}}),
+            )
+            .send()
+            .await
+        {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(_) => return Ok(json!("")),
+            },
+            Err(_) => return Ok(json!("")),
+        };
+        if resp.get("err_no").and_then(|v| v.as_i64()) == Some(0) {
+            Ok(json!(resp
+                .pointer("/data/account")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")))
+        } else {
+            Ok(json!(""))
+        }
     }
 }
 #[async_trait]
@@ -413,6 +433,36 @@ pub fn blake160_lock_address(pubkey_compressed: &[u8], mainnet: bool) -> Option<
     payload.extend_from_slice(&code_hash);
     payload.extend_from_slice(&args);
     bech32_encode(if mainnet { "ckb" } else { "ckt" }, &payload)
+}
+
+pub fn payload_script(payload: &[u8]) -> Option<(Vec<u8>, u8, Vec<u8>)> {
+    if payload.first() == Some(&0) {
+        if payload.len() < 34 {
+            return None;
+        }
+        Some((payload[2..34].to_vec(), payload[1], payload[34..].to_vec()))
+    } else if payload.first() == Some(&1) {
+        if payload.len() < 2 {
+            return None;
+        }
+        let ch: [u8; 32] = match payload[1] {
+            1 => hex::decode("5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8")
+                .ok()?
+                .try_into()
+                .ok()?,
+            _ => hex::decode("5c5065c12562c6f04a50131e9f5a1a282899b97a1d5a4a33a107b7a3746d0e4b")
+                .ok()?
+                .try_into()
+                .ok()?,
+        };
+        Some((ch.to_vec(), 2u8, payload[2..].to_vec()))
+    } else {
+        None
+    }
+}
+pub fn script_args_from_address(address: &str) -> Option<Vec<u8>> {
+    let payload = bech32_decode(address)?;
+    payload_script(&payload).map(|(_, _, args)| args)
 }
 
 /// Legacy `address_to_lock_hash`: 0x lock hashes pass through; bech32 addresses are

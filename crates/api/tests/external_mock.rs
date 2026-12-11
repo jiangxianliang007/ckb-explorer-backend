@@ -9,7 +9,7 @@ use ckb_explorer_core::external::{HttpExternal, Mailer};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Default)]
@@ -42,13 +42,25 @@ async fn rpc_server(result: serde_json::Value) -> MockServer {
 
 #[tokio::test]
 async fn external_clients_via_mock_servers() {
-    // DAS over HTTP GET
+    // DAS reverse/record over HTTP POST (legacy DasIndexerService)
     let das_server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/account/.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"account":"seed.test"})))
+    Mock::given(method("POST"))
+        .and(path("/reverse/record"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"err_no":0,"data":{"account":"seed.test"}})),
+        )
         .mount(&das_server)
         .await;
+    // Crafted DAS address: full-format payload, args = [0x05] ++ manager(20) ++ owner(20); manager = last 20 bytes
+    let das_addr = {
+        let mut payload: Vec<u8> = vec![0x00, 0x02];
+        payload.extend_from_slice(&[0x11u8; 32]);
+        payload.push(0x05);
+        payload.extend_from_slice(&[0x22u8; 20]);
+        payload.extend_from_slice(&[0x33u8; 20]);
+        ckb_explorer_core::external::bech32_encode("ckb", &payload).expect("das address")
+    };
     let btc_server = rpc_server(json!({"txid":"abc123","vin":[]})).await;
     let cota_server = rpc_server(json!(true)).await;
     let fiber_server = rpc_server(json!({})).await;
@@ -77,14 +89,17 @@ async fn external_clients_via_mock_servers() {
     }
 
     // DAS query
-    let req = Request::builder().method("POST").uri("/api/v2/das_accounts")
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/das_accounts")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"addresses":["ckb1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"]}"#)).unwrap();
+        .body(Body::from(format!(r#"{{"addresses":["{das_addr}"]}}"#)))
+        .unwrap();
     let r = app.clone().oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let v = j(r).await;
     let key = v.as_object().unwrap().keys().next().cloned().unwrap();
-    assert_eq!(v[&key]["account"], "seed.test");
+    assert_eq!(v[&key], "seed.test");
 
     // Bitcoin raw tx query via RPC mock
     let req = Request::builder()
@@ -113,11 +128,13 @@ async fn external_clients_via_mock_servers() {
         .method("POST")
         .uri("/api/v2/fiber/peers")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"peer_id":"p1","address":"127.0.0.1:8227"}"#))
+        .body(Body::from(format!(
+            r#"{{"peer_id":"p1","rpc_listening_addr":"{}"}}"#,
+            fiber_server.uri()
+        )))
         .unwrap();
     let r = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    assert_eq!(j(r).await["peer_id"], "p1");
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
 
     // SSRI client direct (mock returns hex "TestToken" for every field call)
     let fields = state
