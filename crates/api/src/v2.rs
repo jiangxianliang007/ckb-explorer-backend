@@ -632,26 +632,40 @@ async fn stats_tx_fees(State(s): State<AppState>) -> Response {
     )
 }
 async fn stats_contract_dist(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let mut where_c = "verified = true".to_string();
-    if let Some(h) = q.get("code_hashes") {
-        let hashes: Vec<String> = h
-            .split(',')
-            .map(|x| {
-                format!(
-                    "encode(type_hash,'hex') = {}",
-                    lit(x.trim().trim_start_matches("0x"))
-                )
-            })
-            .collect();
-        if !hashes.is_empty() {
-            where_c = format!("({})", hashes.join(" OR "));
+    let hashes: Vec<String> = q
+        .get("code_hashes")
+        .map(|h| {
+            h.split(',')
+                .map(|x| x.trim().trim_start_matches("0x").to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let rows = if hashes.is_empty() {
+        all_bound(
+            &s,
+            "SELECT * FROM contracts WHERE verified = true LIMIT 1000",
+            &[],
+        )
+        .await
+    } else {
+        all_bound(&s, "SELECT * FROM contracts WHERE verified = true AND encode(type_hash,'hex') = ANY($1) LIMIT 1000", &[text_list(&hashes)]).await
+    };
+    fn ckb_amount_json(shannon: &str) -> Value {
+        let n: i128 = shannon.parse().unwrap_or(0);
+        let int_part = n / 100_000_000;
+        let frac = (n % 100_000_000).abs();
+        if frac == 0 {
+            return serde_json::json!(int_part);
         }
+        let mut s = format!("{}.{:08}", int_part, frac);
+        while s.ends_with('0') {
+            s.pop();
+        }
+        s.parse::<f64>()
+            .map(|f| serde_json::json!(f))
+            .unwrap_or(Value::String(s))
     }
-    let rows = all(
-        &s,
-        &format!("SELECT * FROM contracts WHERE {} LIMIT 1000", where_c),
-    )
-    .await;
     let data: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -661,7 +675,7 @@ async fn stats_contract_dist(State(s): State<AppState>, Query(q): Query<Q>) -> R
                 "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
                 "tx_count": r.get("ckb_transactions_count").cloned().unwrap_or(Value::Null),
                 "h24_tx_count": r.get("h24_ckb_transactions_count").cloned().unwrap_or(Value::Null),
-                "ckb_amount": Value::String("0".into()),
+                "ckb_amount": ckb_amount_json(&get_str(r, "total_referring_cells_capacity")),
                 "address_count": r.get("addresses_count").cloned().unwrap_or(Value::Null),
             })
         })
@@ -951,7 +965,7 @@ async fn coll_item_transfer_show(
     generic_show(&s, "token_transfers", "id", &tid).await
 }
 async fn cota_issuer_minted(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let rows = all(&s, &format!("SELECT * FROM token_items ti JOIN addresses a ON a.id = ti.owner_id WHERE a.address_hash = {} LIMIT 100", lit(&id))).await;
+    let rows = all_bound(&s, "SELECT * FROM token_items ti JOIN addresses a ON a.id = ti.owner_id WHERE encode(a.address_hash,'hex') = $1 LIMIT 100", &[txt(&hex::encode(id.as_bytes()))]).await;
     json(v2_data(Value::Array(rows.iter().map(generic_v2).collect())))
 }
 
@@ -1057,12 +1071,10 @@ async fn rgb_assets_stats(State(s): State<AppState>, Query(q): Query<Q>) -> Resp
     )
 }
 async fn rgb_top_holders(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let rows = all(
+    let rows = all_bound(
         &s,
-        &format!(
-            "SELECT * FROM udt_accounts WHERE type_hash = {} ORDER BY amount DESC LIMIT 100",
-            lit(&id)
-        ),
+        "SELECT * FROM udt_accounts WHERE type_hash = $1 ORDER BY amount DESC LIMIT 100",
+        &[txt(&id)],
     )
     .await;
     let resp = json(v2_data(Value::Array(rows.iter().map(generic_v2).collect())));
@@ -1270,18 +1282,7 @@ async fn script_tx_item(s: &AppState, r: &Map<String, Value>) -> Value {
         .await,
         "address_id",
     );
-    let ann = one_bound(s, "SELECT bt.txid FROM bitcoin_annotations ba JOIN bitcoin_vouts bv ON bv.ckb_transaction_id = ba.ckb_transaction_id JOIN bitcoin_transactions bt ON bt.id = bv.bitcoin_transaction_id WHERE ba.ckb_transaction_id = $1 LIMIT 1", &[int(txid)]).await;
-    let (is_rgb, rgb_txid) = match &ann {
-        Some(a) => (true, a.get("txid").cloned().unwrap_or(Value::Null)),
-        None => (false, Value::Null),
-    };
-    let has_btc_vout = one_bound(
-        s,
-        "SELECT id FROM bitcoin_vouts WHERE ckb_transaction_id = $1 LIMIT 1",
-        &[int(txid)],
-    )
-    .await
-    .is_some();
+    let (is_rgb, has_btc_vout, rgb_txid, _rgb_step) = crate::v1::tx_rgb_flags_pub(s, txid).await;
     serde_json::json!({
         "id": r.get("id").cloned().unwrap_or(Value::Null),
         "tx_hash": r.get("tx_hash").cloned().unwrap_or(Value::Null),

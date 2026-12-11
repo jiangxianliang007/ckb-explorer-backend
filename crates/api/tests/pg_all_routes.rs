@@ -507,6 +507,24 @@ async fn all_routes_against_seeded_pg() {
                 .borrow_mut()
                 .push("tx cell_deps out_point mismatch".into());
         }
+        if v["data"]["attributes"]["is_rgb_transaction"] != serde_json::json!(true) {
+            failures.borrow_mut().push(format!(
+                "tx is_rgb_transaction mismatch: {body2}",
+                body2 = String::from_utf8_lossy(&bytes)
+            ));
+        }
+        if v["data"]["attributes"]["is_btc_time_lock"] != serde_json::json!(true) {
+            failures
+                .borrow_mut()
+                .push("tx is_btc_time_lock mismatch (tags btc_time)".into());
+        }
+        if v["data"]["attributes"]["rgb_txid"]
+            .as_str()
+            .map(|x| !x.starts_with("seedtxid"))
+            .unwrap_or(true)
+        {
+            failures.borrow_mut().push("tx rgb_txid mismatch".into());
+        }
     }
     {
         let (_s, body) = status_and_text(
@@ -715,6 +733,41 @@ async fn all_routes_against_seeded_pg() {
             failures
                 .borrow_mut()
                 .push(format!("contract csv header mismatch: {body}"));
+        }
+    }
+
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2(
+                "GET",
+                "/api/v2/statistics/contract_resource_distributed",
+                None,
+                None,
+            ),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let item = v.as_array().and_then(|a| {
+            a.iter()
+                .find(|x| x["name"] == serde_json::json!("Test Contract"))
+        });
+        match item {
+            Some(it) => {
+                if it["ckb_amount"] != serde_json::json!(70) {
+                    failures.borrow_mut().push(format!(
+                        "contract_resource_distributed ckb_amount != 70: {body}"
+                    ));
+                }
+                if it["hash_type"] != serde_json::json!("type") {
+                    failures.borrow_mut().push(format!(
+                        "contract_resource_distributed hash_type mismatch: {body}"
+                    ));
+                }
+            }
+            None => failures.borrow_mut().push(format!(
+                "contract_resource_distributed missing Test Contract: {body}"
+            )),
         }
     }
 

@@ -101,6 +101,7 @@ pub fn block_list_attrs(m: &Map<String, Value>) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn tx_attrs(
     m: &Map<String, Value>,
     detail: bool,
@@ -109,6 +110,10 @@ pub fn tx_attrs(
     witnesses: Value,
     cell_deps: Value,
     header_deps: Value,
+    is_rgb: bool,
+    is_btc_time: bool,
+    rgb_txid: Value,
+    rgb_step: Value,
 ) -> Value {
     let mut a = pick(m, &["is_cellbase", "tx_status"]);
     a.insert(
@@ -136,15 +141,15 @@ pub fn tx_attrs(
             "cycles".into(),
             m.get("cycles").cloned().unwrap_or(Value::Null),
         );
-        a.insert("is_rgb_transaction".into(), Value::Bool(false));
-        a.insert("is_btc_time_lock".into(), Value::Bool(false));
-        a.insert("rgb_txid".into(), Value::Null);
-        a.insert("rgb_transfer_step".into(), Value::Null);
+        a.insert("is_rgb_transaction".into(), Value::Bool(is_rgb));
+        a.insert("is_btc_time_lock".into(), Value::Bool(is_btc_time));
+        a.insert("rgb_txid".into(), rgb_txid);
+        a.insert("rgb_transfer_step".into(), rgb_step);
     } else {
-        a.insert("is_rgb_transaction".into(), Value::Bool(false));
-        a.insert("is_btc_time_lock".into(), Value::Bool(false));
-        a.insert("rgb_txid".into(), Value::Null);
-        a.insert("rgb_transfer_step".into(), Value::Null);
+        a.insert("is_rgb_transaction".into(), Value::Bool(is_rgb));
+        a.insert("is_btc_time_lock".into(), Value::Bool(is_btc_time));
+        a.insert("rgb_txid".into(), rgb_txid);
+        a.insert("rgb_transfer_step".into(), rgb_step);
     }
     a.insert("display_inputs".into(), inputs);
     a.insert("display_outputs".into(), outputs);

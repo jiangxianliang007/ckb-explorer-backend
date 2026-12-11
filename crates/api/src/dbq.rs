@@ -95,3 +95,7 @@ pub async fn count_bound(s: &AppState, sql: &str, params: &[ckb_explorer_core::d
 pub fn int_list(v: &[String]) -> ckb_explorer_core::db::Bound {
     ckb_explorer_core::db::Bound::IntList(v.iter().map(|x| x.parse().unwrap_or(-1)).collect())
 }
+
+pub fn text_list(v: &[String]) -> ckb_explorer_core::db::Bound {
+    ckb_explorer_core::db::Bound::TextList(v.to_vec())
+}

@@ -10,7 +10,7 @@ TRUNCATE account_books, address_udt_transactions, udt_transactions, cell_data, c
   fiber_peers, fiber_graph_nodes, fiber_channels, fiber_graph_channels, fiber_statistics,
   bitcoin_addresses, bitcoin_transactions, bitcoin_statistics, rgbpp_assets_statistics,
   udt_hourly_statistics, omiga_inscription_infos,
-  bitcoin_address_mappings, bitcoin_annotations, bitcoin_vouts, fiber_transactions, ssri_contracts, fiber_udt_cfg_infos CASCADE;
+  bitcoin_address_mappings, bitcoin_annotations, bitcoin_vouts, bitcoin_transfers, fiber_transactions, ssri_contracts, fiber_udt_cfg_infos CASCADE;
 
 INSERT INTO lock_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at)
 VALUES (1, decode('aabb','hex'), decode('0101010101010101010101010101010101010101010101010101010101010101','hex'), 'type', '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', now(), now());
@@ -87,7 +87,7 @@ INSERT INTO bitcoin_statistics (id, "timestamp", transactions_count, addresses_c
 INSERT INTO rgbpp_assets_statistics (id, indicator, value, network, created_at, updated_at) VALUES (1, 2, 1, 0, now(), now());
 
 INSERT INTO bitcoin_address_mappings (id, bitcoin_address_id, ckb_address_id, created_at, updated_at) VALUES (1, 1, 1, now(), now());
-INSERT INTO bitcoin_annotations (id, ckb_transaction_id, leap_direction, transfer_step, tags, created_at, updated_at) VALUES (1, 1, 0, 0, ARRAY['rgb'], now(), now());
+INSERT INTO bitcoin_annotations (id, ckb_transaction_id, leap_direction, transfer_step, tags, created_at, updated_at) VALUES (1, 1, 0, 0, ARRAY['rgbpp','btc_time'], now(), now());
 INSERT INTO bitcoin_vouts (id, bitcoin_transaction_id, bitcoin_address_id, data, "index", op_return, ckb_transaction_id, cell_output_id, address_id, status, created_at, updated_at)
 VALUES (1, 1, 1, decode('aabbcc','hex'), 0, true, 1, 1, 1, 0, now(), now());
 INSERT INTO fiber_transactions (id, fiber_peer_id, fiber_channel_id, ckb_transaction_id, created_at, updated_at) VALUES (1, 1, 1, 1, now(), now());
@@ -95,4 +95,5 @@ INSERT INTO ssri_contracts (id, contract_id, methods, is_udt, code_hash, hash_ty
 VALUES (1, 1, ARRAY['udt_name'], true, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', now(), now());
 UPDATE fiber_graph_channels SET channel_outpoint = 'outpoint-seed-1', node1 = 'node-seed-1', node2 = 'node-seed-2', chain_hash = '0x00', capacity = 100, created_timestamp = 1700000000 WHERE id = 1;
 INSERT INTO fiber_udt_cfg_infos (id, fiber_graph_node_id, udt_id, auto_accept_amount, created_at, updated_at) VALUES (1, 1, 1, 100, now(), now());
+INSERT INTO bitcoin_transfers (id, bitcoin_transaction_id, ckb_transaction_id, cell_output_id, lock_type, created_at, updated_at) VALUES (1, 1, 1, 1, 0, now(), now());
 COMMIT;

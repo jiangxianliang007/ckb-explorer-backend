@@ -356,6 +356,48 @@ pub(crate) async fn lock_script_json(s: &AppState, a: &Map<String, Value>) -> Va
     })
 }
 
+pub(crate) async fn tx_rgb_flags_pub(s: &AppState, txid: i64) -> (bool, bool, Value, Value) {
+    let ann = one_bound(
+        s,
+        "SELECT tags, transfer_step FROM bitcoin_annotations WHERE ckb_transaction_id = $1 LIMIT 1",
+        &[int(txid)],
+    )
+    .await;
+    let tags: Vec<String> = ann
+        .as_ref()
+        .and_then(|a| a.get("tags").cloned())
+        .map(|v| match v {
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|y| y.to_string()))
+                .collect(),
+            Value::String(st) => vec![st],
+            _ => vec![],
+        })
+        .unwrap_or_default();
+    let is_rgb = tags.iter().any(|x| x == "rgbpp");
+    let is_btc_time = tags.iter().any(|x| x == "btc_time");
+    let step = ann
+        .as_ref()
+        .and_then(|a| a.get("transfer_step").cloned())
+        .unwrap_or(Value::Null);
+    if !is_rgb && !is_btc_time {
+        return (false, false, Value::Null, step);
+    }
+    let transfer = one_bound(s, "SELECT bt.txid FROM bitcoin_transfers btr JOIN bitcoin_transactions bt ON bt.id = btr.bitcoin_transaction_id WHERE btr.ckb_transaction_id = $1 ORDER BY btr.lock_type ASC LIMIT 1", &[int(txid)]).await;
+    let rgb_txid = transfer
+        .and_then(|x| x.get("txid").cloned())
+        .unwrap_or(Value::Null);
+    (is_rgb, is_btc_time, rgb_txid, step)
+}
+pub(crate) async fn tx_rgb_flags(
+    s: &AppState,
+    tx: &Map<String, Value>,
+) -> (bool, bool, Value, Value) {
+    let txid: i64 = get_str(tx, "id").parse().unwrap_or(-1);
+    tx_rgb_flags_pub(s, txid).await
+}
+
 pub(crate) async fn address_extras(
     s: &AppState,
     a: &Map<String, Value>,
@@ -446,14 +488,10 @@ async fn tx_show(
                 (Value::Array(vec![]), Value::Array(vec![]))
             };
             let (wits, deps, hdeps) = tx_detail_parts(&s, &r).await;
-            let mut attrs = tx_attrs(&r, true, ins, outs, wits, deps, hdeps);
-            let txid_i: i64 = get_str(&r, "id").parse().unwrap_or(-1);
-            if let Some(ann) = one_bound(&s, "SELECT bt.txid FROM bitcoin_annotations ba JOIN bitcoin_transactions bt ON bt.ckb_transaction_id = ba.ckb_transaction_id WHERE ba.ckb_transaction_id = $1 LIMIT 1", &[int(txid_i)]).await {
-                if let Value::Object(ref mut m) = attrs {
-                    m.insert("is_rgb_transaction".into(), Value::Bool(true));
-                    m.insert("rgb_txid".into(), ann.get("txid").cloned().unwrap_or(Value::Null));
-                }
-            }
+            let (is_rgb, is_btc, rgb_txid, rgb_step) = tx_rgb_flags(&s, &r).await;
+            let attrs = tx_attrs(
+                &r, true, ins, outs, wits, deps, hdeps, is_rgb, is_btc, rgb_txid, rgb_step,
+            );
             let resp = json(v1_data(&row_id(&r), "ckb_transaction", attrs));
             with_cache_control(resp, "max-age=10, public, must-revalidate")
         }
@@ -819,6 +857,7 @@ async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
         }
         if let Ok(t) = find_tx(&s, &key).await {
             let (wits, deps, hdeps) = tx_detail_parts(&s, &t).await;
+            let (is_rgb, is_btc, rgb_txid, rgb_step) = tx_rgb_flags(&s, &t).await;
             return json(v1_data(
                 &row_id(&t),
                 "ckb_transaction",
@@ -830,6 +869,10 @@ async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
                     wits,
                     deps,
                     hdeps,
+                    is_rgb,
+                    is_btc,
+                    rgb_txid,
+                    rgb_step,
                 ),
             ));
         }
@@ -1526,12 +1569,10 @@ async fn udt_update(
 ) -> Response {
     let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
     let hex = id.strip_prefix("0x").unwrap_or(&id);
-    let row = one_sql(
+    let row = one_bound(
         &s,
-        &format!(
-            "SELECT * FROM udts WHERE type_hash = {} LIMIT 1",
-            lit(&format!("0x{hex}"))
-        ),
+        "SELECT * FROM udts WHERE type_hash = $1 LIMIT 1",
+        &[txt(&format!("0x{hex}"))],
     )
     .await;
     let Some(row) = row else {
@@ -1589,17 +1630,21 @@ async fn udt_update(
             ("icon_file", "icon_file"),
         ] {
             if let Some(v) = body.get(key) {
-                let litv = match v {
-                    Value::String(st) => lit(st),
-                    Value::Number(n) => n.to_string(),
+                let rid: i64 = get_str(&row, "id").parse().unwrap_or(-1);
+                let q = format!("UPDATE udts SET {col} = $1 WHERE id = $2");
+                let _ = match v {
+                    Value::String(st) => {
+                        sqlx::query(&q).bind(st.clone()).bind(rid).execute(p).await
+                    }
+                    Value::Number(n) => {
+                        sqlx::query(&q)
+                            .bind(n.as_i64().unwrap_or(0))
+                            .bind(rid)
+                            .execute(p)
+                            .await
+                    }
                     _ => continue,
                 };
-                let _ = sqlx::query(&format!(
-                    "UPDATE udts SET {col} = {litv} WHERE id = {}",
-                    get_str(&row, "id")
-                ))
-                .execute(p)
-                .await;
             }
         }
     }
@@ -1758,8 +1803,8 @@ async fn udt_txs_show(
         Err(e) => return err(e),
     };
     let hex = id.strip_prefix("0x").unwrap_or(&id);
-    let rows = all(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id=t.id JOIN udts u ON u.id=ut.udt_id WHERE u.type_hash = {} ORDER BY t.id DESC LIMIT {} OFFSET {}", lit(&format!("0x{hex}")), per, (page-1).max(0)*per)).await;
-    let total = count_sql(&s, &format!("SELECT count(*) FROM udt_transactions ut JOIN udts u ON u.id=ut.udt_id WHERE u.type_hash = {}", lit(&format!("0x{hex}")))).await;
+    let rows = all_bound(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[txt(&format!("0x{hex}"))]).await;
+    let total = count_bound(&s, "SELECT count(*) AS c FROM udt_transactions ut JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1", &[txt(&format!("0x{hex}"))]).await;
     txs_json(rows, page, per, total)
 }
 async fn udt_verification_update(
@@ -1768,12 +1813,10 @@ async fn udt_verification_update(
     Query(q): Query<Q>,
 ) -> Response {
     let hex = id.strip_prefix("0x").unwrap_or(&id);
-    let udt = one_sql(
+    let udt = one_bound(
         &s,
-        &format!(
-            "SELECT * FROM udts WHERE type_hash = {} LIMIT 1",
-            lit(&format!("0x{hex}"))
-        ),
+        "SELECT * FROM udts WHERE type_hash = $1 LIMIT 1",
+        &[txt(&format!("0x{hex}"))],
     )
     .await;
     let Some(udt) = udt else {
@@ -1783,10 +1826,12 @@ async fn udt_verification_update(
     if email.is_empty() {
         return e(1033, "UDT has no contact email", "", 400);
     }
-    let token = uuid::Uuid::new_v4().to_string();
+    let token_num: i64 = ((chrono::Utc::now().timestamp_subsec_nanos() as i64).abs() % 1_000_000)
+        .rem_euclid(1_000_000);
+    let token = format!("{token_num:06}");
     if let Some(p) = &s.pool {
-        let uid = get_str(&udt, "id");
-        let _ = sqlx::query(&format!("INSERT INTO udt_verifications (udt_id, token, created_at, updated_at) VALUES ({}, {}, now(), now()) ON CONFLICT (udt_id) DO UPDATE SET token = EXCLUDED.token, updated_at = now()", uid.parse::<i64>().unwrap_or(-1), lit(&token))).execute(p).await;
+        let uid: i64 = get_str(&udt, "id").parse().unwrap_or(-1);
+        let _ = sqlx::query("INSERT INTO udt_verifications (udt_id, token, created_at, updated_at) VALUES ($1, $2, now(), now()) ON CONFLICT (udt_id) DO UPDATE SET token = EXCLUDED.token, updated_at = now()").bind(uid).bind(token_num).execute(p).await;
     }
     let _ = q;
     let _ = s.mailer.send_verification(&email, &token).await;

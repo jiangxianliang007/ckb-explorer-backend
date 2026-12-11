@@ -188,6 +188,7 @@ pub enum Bound {
     Text(String),
     Int(i64),
     IntList(Vec<i64>),
+    TextList(Vec<String>),
 }
 pub async fn list_bound(
     pool: &PgPool,
@@ -200,6 +201,7 @@ pub async fn list_bound(
             Bound::Text(s) => q.bind(s.clone()),
             Bound::Int(n) => q.bind(*n),
             Bound::IntList(v) => q.bind(v.clone()),
+            Bound::TextList(v) => q.bind(v.clone()),
         };
     }
     let rows = q.fetch_all(pool).await?;
