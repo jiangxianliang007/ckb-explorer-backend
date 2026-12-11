@@ -139,6 +139,10 @@ async fn all_routes_against_seeded_pg() {
             failures
                 .borrow_mut()
                 .push(format!("{label}: got {got}, want {want}, body={body}"));
+        } else if want == StatusCode::OK && body.trim().is_empty() {
+            failures
+                .borrow_mut()
+                .push(format!("{label}: 200 with empty body"));
         }
     };
 

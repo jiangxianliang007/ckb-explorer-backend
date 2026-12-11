@@ -388,8 +388,8 @@ pub fn bech32_encode(hrp: &str, payload: &[u8]) -> Option<String> {
     values.extend([0u8; 6]);
     let pm = polymod(&values) ^ 1;
     let mut checksum = [0u8; 6];
-    for i in 0..6 {
-        checksum[i] = ((pm >> (5 * (5 - i))) & 31) as u8;
+    for (i, c) in checksum.iter_mut().enumerate() {
+        *c = ((pm >> (5 * (5 - i))) & 31) as u8;
     }
     let mut out = String::new();
     out.push_str(hrp);
