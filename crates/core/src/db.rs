@@ -50,7 +50,7 @@ pub fn row_to_map(row: &sqlx::postgres::PgRow) -> Map<String, Value> {
             match row.try_get::<Option<Vec<u8>>, _>(name) {
                 Ok(Some(b)) => {
                     // Legacy ckb_hash text columns store raw UTF-8 bytes of the string.
-                    if ["address_hash", "issuer_address"].contains(&name) {
+                    if ["address_hash", "issuer_address", "txid"].contains(&name) {
                         match String::from_utf8(b.clone()) {
                             Ok(s) => Value::String(s),
                             Err(_) => Value::String(format!("0x{}", hex::encode(&b))),
@@ -187,6 +187,7 @@ pub async fn one_where(
 pub enum Bound {
     Text(String),
     Int(i64),
+    IntList(Vec<i64>),
 }
 pub async fn list_bound(
     pool: &PgPool,
@@ -198,6 +199,7 @@ pub async fn list_bound(
         q = match p {
             Bound::Text(s) => q.bind(s.clone()),
             Bound::Int(n) => q.bind(*n),
+            Bound::IntList(v) => q.bind(v.clone()),
         };
     }
     let rows = q.fetch_all(pool).await?;

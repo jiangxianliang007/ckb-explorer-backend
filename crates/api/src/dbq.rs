@@ -85,3 +85,13 @@ pub fn txt(v: &str) -> ckb_explorer_core::db::Bound {
 pub fn int(v: i64) -> ckb_explorer_core::db::Bound {
     ckb_explorer_core::db::Bound::Int(v)
 }
+
+pub async fn count_bound(s: &AppState, sql: &str, params: &[ckb_explorer_core::db::Bound]) -> i64 {
+    one_bound(s, sql, params)
+        .await
+        .map(|r| crate::http::get_str(&r, "c").parse().unwrap_or(0))
+        .unwrap_or(0)
+}
+pub fn int_list(v: &[String]) -> ckb_explorer_core::db::Bound {
+    ckb_explorer_core::db::Bound::IntList(v.iter().map(|x| x.parse().unwrap_or(-1)).collect())
+}

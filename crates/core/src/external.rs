@@ -350,6 +350,71 @@ pub fn bech32_decode(addr: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn bech32_encode(hrp: &str, payload: &[u8]) -> Option<String> {
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    // convertbits 8 -> 5 (pad)
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut data5: Vec<u8> = Vec::new();
+    for b in payload {
+        acc = (acc << 8) | (*b as u32);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            data5.push(((acc >> bits) & 31) as u8);
+        }
+    }
+    if bits > 0 {
+        data5.push(((acc << (5 - bits)) & 31) as u8);
+    }
+    fn polymod(vals: &[u8]) -> u32 {
+        let gen: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        let mut chk: u32 = 1;
+        for v in vals {
+            let top = chk >> 25;
+            chk = ((chk & 0x1ffffff) << 5) ^ (*v as u32);
+            for (i, g) in gen.iter().enumerate() {
+                if (top >> i) & 1 == 1 {
+                    chk ^= *g;
+                }
+            }
+        }
+        chk
+    }
+    let mut values: Vec<u8> = hrp.bytes().map(|b| b >> 5).collect();
+    values.push(0);
+    values.extend(hrp.bytes().map(|b| b & 31));
+    values.extend_from_slice(&data5);
+    values.extend([0u8; 6]);
+    let pm = polymod(&values) ^ 1;
+    let mut checksum = [0u8; 6];
+    for i in 0..6 {
+        checksum[i] = ((pm >> (5 * (5 - i))) & 31) as u8;
+    }
+    let mut out = String::new();
+    out.push_str(hrp);
+    out.push('1');
+    for v in data5.iter().chain(checksum.iter()) {
+        out.push(CHARSET[*v as usize] as char);
+    }
+    Some(out)
+}
+
+/// Build a full-format CKB address for the secp256k1-blake160 sighash-all lock.
+pub fn blake160_lock_address(pubkey_compressed: &[u8], mainnet: bool) -> Option<String> {
+    // SECP256K1_BLAKE160_SIGHASH_ALL type code hash (well-known system code hash)
+    let code_hash: [u8; 32] =
+        hex::decode("5c5065c12562c6f04a50131e9f5a1a282899b97a1d5a4a33a107b7a3746d0e4b")
+            .ok()?
+            .try_into()
+            .ok()?;
+    let args = CkbSignatureVerifier::pubkey_blake160(pubkey_compressed);
+    let mut payload: Vec<u8> = vec![0x00, 0x02]; // full format, hash_type=type
+    payload.extend_from_slice(&code_hash);
+    payload.extend_from_slice(&args);
+    bech32_encode(if mainnet { "ckb" } else { "ckt" }, &payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +434,40 @@ mod tests {
         sig65.push(if rec.is_y_odd() { 28 } else { 27 });
         let recovered = CkbSignatureVerifier::recover_pubkey(b"hello", &sig65).unwrap();
         assert_eq!(recovered, vk.to_sec1_point(true).as_bytes().to_vec());
+    }
+    #[test]
+    fn verify_roundtrip_with_bech32_address() {
+        use k256::ecdsa::SigningKey;
+        use sha2::Digest as _;
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let vk = sk.verifying_key();
+        let pubkey = vk.to_sec1_point(true).as_bytes().to_vec();
+        let addr = blake160_lock_address(&pubkey, false).expect("address");
+        assert!(addr.starts_with("ckt1"), "{addr}");
+        let msg = b"portfolio login".to_vec();
+        let digest: [u8; 32] = sha2::Sha256::digest(&msg).into();
+        let (sig, rec) = sk.sign_prehash_recoverable(&digest);
+        let mut sig65 = sig.to_bytes().to_vec();
+        sig65.push(if rec.is_y_odd() { 1 } else { 0 });
+        let verifier = CkbSignatureVerifier;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let msg_hex = format!("0x{}", hex::encode(&msg));
+        let sig_hex = format!("0x{}", hex::encode(&sig65));
+        assert!(rt.block_on(verifier.verify(&addr, &msg_hex, &sig_hex)));
+        // tampered signature must fail
+        let mut bad = sig65.clone();
+        bad[0] ^= 0xff;
+        assert!(!rt.block_on(verifier.verify(
+            &addr,
+            &msg_hex,
+            &format!("0x{}", hex::encode(&bad))
+        )));
+        // wrong address must fail
+        let other_pk = {
+            let sk2 = SigningKey::from_slice(&[9u8; 32]).unwrap();
+            sk2.verifying_key().to_sec1_point(true).as_bytes().to_vec()
+        };
+        let other_addr = blake160_lock_address(&other_pk, false).unwrap();
+        assert!(!rt.block_on(verifier.verify(&other_addr, &msg_hex, &sig_hex)));
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -14,11 +15,96 @@ pub struct Config {
     pub bitcoin_node_url: Option<String>,
     pub fiber_node_url: Option<String>,
     pub ssri_url: Option<String>,
+    pub special_addresses: HashMap<String, String>,
+    pub multisig_code_hash: Option<String>,
+    pub secp_multisig_cell_type_hash: Option<String>,
+    pub btc_time_code_hash: Vec<String>,
+    pub rgbpp_code_hash: Vec<String>,
+}
+
+fn unquote(v: &str) -> String {
+    v.trim().trim_matches('"').trim_matches('\'').to_string()
+}
+
+/// Minimal YAML subset parser for the legacy settings files:
+/// top-level scalars, `special_addresses:` map, and list values (`key:\n  - "x"`).
+pub fn parse_settings(text: &str, cfg: &mut Config) {
+    let mut section = "";
+    let mut list_key = "";
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented {
+            list_key = "";
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                section = k;
+                match k {
+                    "multisig_code_hash" if !v.is_empty() => {
+                        cfg.multisig_code_hash = Some(unquote(v))
+                    }
+                    "secp_multisig_cell_type_hash" if !v.is_empty() => {
+                        cfg.secp_multisig_cell_type_hash = Some(unquote(v))
+                    }
+                    "rgbpp_code_hash" | "btc_time_code_hash" => list_key = k,
+                    _ => {}
+                }
+                if (k == "rgbpp_code_hash" || k == "btc_time_code_hash")
+                    && !v.is_empty()
+                    && v != "[]"
+                {
+                    let val = unquote(v.trim_start_matches('[').trim_end_matches(']'));
+                    if k == "rgbpp_code_hash" {
+                        cfg.rgbpp_code_hash.push(val);
+                    } else {
+                        cfg.btc_time_code_hash.push(val);
+                    }
+                }
+            }
+            continue;
+        }
+        let t = line.trim();
+        if section == "special_addresses" {
+            if let Some((k, v)) = t.split_once(':') {
+                cfg.special_addresses
+                    .insert(k.trim().to_string(), unquote(v.trim()));
+            }
+        } else if !list_key.is_empty() && t.starts_with('-') {
+            let val = unquote(t.trim_start_matches('-').trim());
+            if list_key == "rgbpp_code_hash" {
+                cfg.rgbpp_code_hash.push(val);
+            } else {
+                cfg.btc_time_code_hash.push(val);
+            }
+        }
+    }
+}
+
+fn load_settings_files(cfg: &mut Config) {
+    let mode = env::var("CKB_NET_MODE").unwrap_or_else(|_| "mainnet".into());
+    let rails_env = env::var("RAILS_ENV").unwrap_or_else(|_| "development".into());
+    let candidates = [
+        "config/settings.yml".to_string(),
+        format!("config/settings/{rails_env}.yml"),
+        format!("config/settings.{mode}.yml"),
+        "../ckb-explorer/config/settings.yml".to_string(),
+        format!("../ckb-explorer/config/settings/{rails_env}.yml"),
+        format!("../ckb-explorer/config/settings.{mode}.yml"),
+    ];
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            parse_settings(&text, cfg);
+        }
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
+        let mut cfg = Self {
             database_url: env::var("DATABASE_URL").ok(),
             redis_url: env::var("REDIS_URL").ok(),
             port: env::var("PORT")
@@ -41,6 +127,51 @@ impl Default for Config {
             bitcoin_node_url: env::var("BITCOIN_NODE_URL").ok(),
             fiber_node_url: env::var("FIBER_NODE_URL").ok(),
             ssri_url: env::var("SSRI_URL").ok(),
+            special_addresses: HashMap::new(),
+            multisig_code_hash: None,
+            secp_multisig_cell_type_hash: None,
+            btc_time_code_hash: Vec::new(),
+            rgbpp_code_hash: Vec::new(),
+        };
+        load_settings_files(&mut cfg);
+        cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn base() -> Config {
+        Config {
+            database_url: None,
+            redis_url: None,
+            port: 3000,
+            secret_key_base: String::new(),
+            auth_access_expire: 0,
+            ckb_node_url: String::new(),
+            ckb_ws_url: String::new(),
+            das_indexer_url: String::new(),
+            cota_aggregator_url: None,
+            bitcoin_node_url: None,
+            fiber_node_url: None,
+            ssri_url: None,
+            special_addresses: HashMap::new(),
+            multisig_code_hash: None,
+            secp_multisig_cell_type_hash: None,
+            btc_time_code_hash: Vec::new(),
+            rgbpp_code_hash: Vec::new(),
         }
+    }
+    #[test]
+    fn parses_special_and_lists() {
+        let mut cfg = base();
+        parse_settings("special_addresses:\n  ckb1abc: \"ckb1xyz\"\nother: 1\nrgbpp_code_hash:\n  - \"0xaaa\"\n  - \"0xbbb\"\nbtc_time_code_hash:\n  - \"0xccc\"\nmultisig_code_hash: \"0xddd\"\n", &mut cfg);
+        assert_eq!(
+            cfg.special_addresses.get("ckb1abc").map(|s| s.as_str()),
+            Some("ckb1xyz")
+        );
+        assert_eq!(cfg.rgbpp_code_hash, vec!["0xaaa", "0xbbb"]);
+        assert_eq!(cfg.btc_time_code_hash, vec!["0xccc"]);
+        assert_eq!(cfg.multisig_code_hash.as_deref(), Some("0xddd"));
     }
 }

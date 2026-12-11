@@ -117,15 +117,14 @@ async fn address_txs(
     page: i64,
     per: i64,
 ) -> (Vec<Map<String, Value>>, i64) {
-    let total = count_sql(
+    let aid: i64 = addr_id.parse().unwrap_or(-1);
+    let total = count_bound(
         s,
-        &format!(
-            "SELECT count(*) FROM account_books WHERE address_id = {}",
-            addr_id.parse::<i64>().unwrap_or(-1)
-        ),
+        "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
+        &[int(aid)],
     )
     .await;
-    let rows = all(s, &format!("SELECT t.* FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = {} ORDER BY t.id DESC LIMIT {} OFFSET {}", addr_id.parse::<i64>().unwrap_or(-1), per, (page-1).max(0)*per)).await;
+    let rows = all_bound(s, &format!("SELECT t.* FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[int(aid)]).await;
     (rows, total)
 }
 fn txs_json(rows: Vec<Map<String, Value>>, page: i64, per: i64, total: i64) -> Response {
@@ -309,7 +308,58 @@ pub(crate) async fn tx_detail_parts(
     (witnesses, cell_deps, header_deps)
 }
 
-pub(crate) async fn address_extras(s: &AppState, a: &Map<String, Value>) -> (Value, bool, Value) {
+pub(crate) async fn lock_script_json(s: &AppState, a: &Map<String, Value>) -> Value {
+    let ls_id: i64 = get_str(a, "lock_script_id").parse().unwrap_or(-1);
+    if ls_id < 0 {
+        return Value::Null;
+    }
+    let Some(ls) = one_bound(
+        s,
+        "SELECT * FROM lock_scripts WHERE id = $1 LIMIT 1",
+        &[int(ls_id)],
+    )
+    .await
+    else {
+        return Value::Null;
+    };
+    let code_hash = get_str(&ls, "code_hash");
+    let hex_part = code_hash.trim_start_matches("0x");
+    let hash_type = get_str(&ls, "hash_type");
+    let verified_name = if hash_type == "type" {
+        one_bound(s, "SELECT name FROM contracts WHERE verified = true AND deprecated = false AND encode(type_hash,'hex') = $1 LIMIT 1", &[txt(hex_part)]).await
+    } else {
+        one_bound(s, "SELECT name FROM contracts WHERE verified = true AND deprecated = false AND encode(data_hash,'hex') = $1 LIMIT 1", &[txt(hex_part)]).await
+    }.map(|c| c.get("name").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null);
+    let mut tags: Vec<Value> = Vec::new();
+    let multisig = (s.cfg.multisig_code_hash.as_deref() == Some(code_hash.as_str())
+        && hash_type == "data1")
+        || (s.cfg.secp_multisig_cell_type_hash.as_deref() == Some(code_hash.as_str())
+            && hash_type == "type");
+    if multisig {
+        tags.push(Value::String("multisig".into()));
+    }
+    if multisig && get_str(&ls, "args").len() == 58 {
+        tags.push(Value::String("multisig_time_lock".into()));
+    }
+    if hash_type == "type" && s.cfg.btc_time_code_hash.iter().any(|x| x == &code_hash) {
+        tags.push(Value::String("btc_time_lock".into()));
+    }
+    if hash_type == "type" && s.cfg.rgbpp_code_hash.iter().any(|x| x == &code_hash) {
+        tags.push(Value::String("rgb++".into()));
+    }
+    serde_json::json!({
+        "args": ls.get("args").cloned().unwrap_or(Value::Null),
+        "code_hash": ls.get("code_hash").cloned().unwrap_or(Value::Null),
+        "hash_type": ls.get("hash_type").cloned().unwrap_or(Value::Null),
+        "verified_script_name": verified_name,
+        "tags": tags,
+    })
+}
+
+pub(crate) async fn address_extras(
+    s: &AppState,
+    a: &Map<String, Value>,
+) -> (Value, bool, Option<Value>, Value, Value) {
     let aid: i64 = get_str(a, "id").parse().unwrap_or(-1);
     let rows = all_bound(s, "SELECT ua.symbol, ua.decimal, ua.amount, ua.udt_type AS ua_udt_type, u.type_hash AS u_type_hash, u.icon_file, u.udt_type AS u_type, u.total_amount, u.published, u.code_hash, u.args, u.hash_type, u.id AS udt_id FROM udt_accounts ua JOIN udts u ON u.id = ua.udt_id WHERE ua.address_id = $1 AND ua.published = true", &[int(aid)]).await;
     let mut accounts = Vec::new();
@@ -361,13 +411,22 @@ pub(crate) async fn address_extras(s: &AppState, a: &Map<String, Value>) -> (Val
         accounts.push(entry);
     }
     let addr_hash = get_str(a, "address_hash");
-    let special_env = std::env::var("SPECIAL_ADDRESS_HASHES").unwrap_or_default();
-    let is_special = special_env
-        .split(',')
-        .any(|x| !x.is_empty() && x == addr_hash);
+    let special_value = s
+        .cfg
+        .special_addresses
+        .get(&addr_hash)
+        .map(|v| Value::String(v.clone()));
+    let is_special = special_value.is_some();
     let btc = one_bound(s, "SELECT ba.address_hash FROM bitcoin_address_mappings m JOIN bitcoin_addresses ba ON ba.id = m.bitcoin_address_id WHERE m.ckb_address_id = $1 LIMIT 1", &[int(aid)]).await
         .map(|r| r.get("address_hash").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null);
-    (Value::Array(accounts), is_special, btc)
+    let lock_script = lock_script_json(s, a).await;
+    (
+        Value::Array(accounts),
+        is_special,
+        special_value,
+        btc,
+        lock_script,
+    )
 }
 
 async fn tx_show(
@@ -435,21 +494,16 @@ async fn address_show(State(s): State<AppState>, Path(id): Path<String>) -> Resp
     match find_address(&s, &id).await {
         Ok(r) => {
             // enrich lock_script
-            let (udt_accounts, is_special, btc_hash) = address_extras(&s, &r).await;
-            let mut attrs = address_attrs(&r, udt_accounts, is_special, btc_hash);
-            if let Some(ls_id) = r.get("lock_script_id") {
-                if let Some(ls) = one_sql(
-                    &s,
-                    &format!("SELECT * FROM lock_scripts WHERE id = {} LIMIT 1", ls_id),
-                )
-                .await
-                {
-                    if let Value::Object(ref mut m) = attrs {
-                        m.insert("lock_script".into(), generic_v1_attrs(&ls));
-                    }
-                }
-            }
-
+            let (udt_accounts, is_special, special_address, btc_hash, lock_script) =
+                address_extras(&s, &r).await;
+            let attrs = address_attrs(
+                &r,
+                udt_accounts,
+                is_special,
+                special_address,
+                btc_hash,
+                lock_script,
+            );
             with_cache_control(
                 json(v1_data(&row_id(&r), "address", attrs)),
                 "max-age=10, public, must-revalidate, stale-while-revalidate=10",
@@ -780,22 +834,22 @@ async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
             ));
         }
         if let Ok(a) = find_address(&s, &key).await {
-            let (ua, sp, btc) = address_extras(&s, &a).await;
+            let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
             return json(v1_data(
                 &row_id(&a),
                 "address",
-                address_attrs(&a, ua, sp, btc),
+                address_attrs(&a, ua, sp, special_addr, btc, lock_script),
             ));
         }
         if let Some(u) = find_udt(&s, &key).await {
             return json(v1_data(&row_id(&u), "udt", udt_attrs(&u)));
         }
     } else if let Ok(a) = find_address(&s, &key).await {
-        let (ua, sp, btc) = address_extras(&s, &a).await;
+        let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
         return json(v1_data(
             &row_id(&a),
             "address",
-            address_attrs(&a, ua, sp, btc),
+            address_attrs(&a, ua, sp, special_addr, btc, lock_script),
         ));
     }
     e(
@@ -986,8 +1040,8 @@ async fn contract_txs(
         Err(e) => return err(e),
     };
     let hex = id.strip_prefix("0x").unwrap_or(&id);
-    let rows = all(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN cell_deps_out_points cdop ON cdop.tx_hash = t.tx_hash JOIN contracts c ON c.id = cdop.contract_cell_id WHERE encode(c.type_hash,'hex')='{}' OR encode(c.data_hash,'hex')='{}' ORDER BY t.id DESC LIMIT {} OFFSET {}", hex, hex, per, (page-1).max(0)*per)).await;
-    let total = count_sql(&s, &format!("SELECT count(*) FROM contracts c WHERE encode(c.type_hash,'hex')='{}' OR encode(c.data_hash,'hex')='{}'", hex, hex)).await;
+    let rows = all_bound(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN cell_deps_out_points cdop ON cdop.tx_hash = t.tx_hash JOIN contracts c ON c.id = cdop.contract_cell_id WHERE encode(c.type_hash,'hex') = $1 OR encode(c.data_hash,'hex') = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[txt(hex)]).await;
+    let total = count_bound(&s, "SELECT count(*) AS c FROM contracts c WHERE encode(c.type_hash,'hex') = $1 OR encode(c.data_hash,'hex') = $1", &[txt(hex)]).await;
     txs_json(rows, page, per, total)
 }
 async fn dao_contract_txs(

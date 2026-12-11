@@ -438,6 +438,282 @@ async fn all_routes_against_seeded_pg() {
         check("PUT portfolio user", s, StatusCode::NO_CONTENT, &body);
     }
 
+    // --- body/shape assertions (not just status) ---
+    {
+        let (_s, body) =
+            status_and_text(&app, v1("GET", "/api/v1/blocks?page=1&page_size=10", None)).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if v["data"][0]["attributes"]["number"] != serde_json::json!("1") {
+            failures
+                .borrow_mut()
+                .push(format!("blocks list number not stringified 1: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(&app, v1("GET", "/api/v1/blocks/1", None)).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if v["data"]["attributes"]["miner_reward"] != serde_json::json!("100001000") {
+            failures
+                .borrow_mut()
+                .push(format!("block miner_reward mismatch: {body}"));
+        }
+    }
+    {
+        // tx detail: witnesses + display outputs + Cache-Control header
+        let resp = app
+            .clone()
+            .oneshot(v1("GET", &format!("/api/v1/transactions/{TX_HASH}"), None))
+            .await
+            .unwrap();
+        let cc = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|x| x.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !cc.contains("max-age=10") {
+            failures
+                .borrow_mut()
+                .push(format!("tx cache-control missing max-age=10: {cc}"));
+        }
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        let v: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        if v["data"]["attributes"]["witnesses"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
+            failures.borrow_mut().push(format!(
+                "tx witnesses empty: {body2}",
+                body2 = String::from_utf8_lossy(&bytes)
+            ));
+        }
+        if v["data"]["attributes"]["display_outputs"][0]["tx_hash"] != serde_json::json!(TX_HASH) {
+            failures
+                .borrow_mut()
+                .push("tx display_outputs tx_hash mismatch".into());
+        }
+        if v["data"]["attributes"]["cell_deps"][0]["out_point"]["tx_hash"]
+            != serde_json::json!(TX_HASH)
+        {
+            failures
+                .borrow_mut()
+                .push("tx cell_deps out_point mismatch".into());
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v1("GET", &format!("/api/v1/addresses/{LOCK_HASH}"), None),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let attrs = &v["data"]["attributes"];
+        if attrs["lock_script"]["code_hash"]
+            .as_str()
+            .map(|x| !x.starts_with("0x01010101"))
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("address lock_script missing/wrong: {body}"));
+        }
+        if attrs["is_special"] != serde_json::json!("false") {
+            failures
+                .borrow_mut()
+                .push(format!("address is_special mismatch: {body}"));
+        }
+        if attrs.get("special_address").is_some() {
+            failures
+                .borrow_mut()
+                .push("address special_address should be absent for non-special".into());
+        }
+        if attrs["udt_accounts"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("address udt_accounts empty: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v1(
+                "GET",
+                "/api/v1/monetary_data/1?indicator=nominal_apc20",
+                None,
+            ),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let arr = v["data"]["attributes"]["nominal_apc"].as_array();
+        if arr.map(|a| a.len()).unwrap_or(0) != 240 {
+            failures
+                .borrow_mut()
+                .push(format!("monetary nominal_apc len != 240: {body}"));
+        }
+        if arr
+            .and_then(|a| a.first())
+            .map(|x| !x.is_string())
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push("monetary nominal_apc[0] not string".into());
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2(
+                "GET",
+                &format!("/api/v2/scripts/general_info?code_hash={TYPE_HASH}&hash_type=type"),
+                None,
+                None,
+            ),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let item = &v["data"][0];
+        if item["capacity_of_deployed_cells"]
+            .as_str()
+            .map(|x| x == "0")
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("scripts capacity_of_deployed_cells stub: {body}"));
+        }
+        if item["script_out_point"]
+            .as_str()
+            .map(|x| !x.contains('-'))
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("scripts script_out_point stub: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(&app, v1("GET", "/api/v1/nets/version", None)).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if v["data"]["attributes"]["version"] != serde_json::json!("0.110.0") {
+            failures
+                .borrow_mut()
+                .push(format!("nets version mismatch (mock CKB RPC): {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2(
+                "GET",
+                "/api/v2/fiber/graph_nodes?page=1&page_size=10",
+                None,
+                None,
+            ),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let items = v["data"]["fiber_graph_nodes"].as_array();
+        let first = items.and_then(|a| a.first());
+        if first
+            .and_then(|n| n["connected_node_ids"].as_array())
+            .map(|a| !a.iter().any(|x| x == &serde_json::json!("node-seed-2")))
+            .unwrap_or(true)
+        {
+            failures.borrow_mut().push(format!(
+                "fiber connected_node_ids missing node-seed-2: {body}"
+            ));
+        }
+        if first
+            .and_then(|n| n["udt_cfg_infos"].as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("fiber udt_cfg_infos empty: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2("GET", "/api/v2/fiber/graph_nodes/addresses", None, None),
+        )
+        .await;
+        if !body.contains("node-seed-2") {
+            failures.borrow_mut().push(format!(
+                "fiber addresses connections missing node-seed-2: {body}"
+            ));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2(
+                "GET",
+                &format!("/api/v2/ckb_transactions/{TX_HASH}/rgb_digest"),
+                None,
+                None,
+            ),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if v["data"]["txid"]
+            .as_str()
+            .map(|x| !x.starts_with("seedtxid"))
+            .unwrap_or(true)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("rgb_digest txid mismatch: {body}"));
+        }
+    }
+    {
+        let (_s, body) =
+            status_and_text(&app, v1("GET", "/api/v1/blocks/download_csv", None)).await;
+        if !body.starts_with("Blockno,Transactions,UnixTimestamp,Reward(CKB),Miner,date(UTC)") {
+            failures
+                .borrow_mut()
+                .push(format!("blocks csv header mismatch: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v1(
+                "GET",
+                &format!("/api/v1/xudts/snapshot?id={TYPE_HASH}&number=1"),
+                None,
+            ),
+        )
+        .await;
+        if !body.starts_with("Token Symbol,Block Height") {
+            failures
+                .borrow_mut()
+                .push(format!("snapshot csv header mismatch: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v1("GET", "/api/v1/contract_transactions/download_csv", None),
+        )
+        .await;
+        if !body.starts_with("Txn hash,Address,Blockno") {
+            failures
+                .borrow_mut()
+                .push(format!("contract csv header mismatch: {body}"));
+        }
+    }
+
     let failures = failures.borrow();
     assert!(
         failures.is_empty(),

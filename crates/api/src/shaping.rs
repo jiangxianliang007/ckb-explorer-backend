@@ -155,7 +155,9 @@ pub fn address_attrs(
     m: &Map<String, Value>,
     udt_accounts: Value,
     is_special: bool,
+    special_address: Option<Value>,
     bitcoin_address_hash: Value,
+    lock_script: Value,
 ) -> Value {
     let mut a = pick(m, &["lock_info"]);
     a.insert(
@@ -170,6 +172,12 @@ pub fn address_attrs(
     a.insert("dao_deposit".into(), sfield(m, "dao_deposit"));
     a.insert("interest".into(), sfield(m, "interest"));
     a.insert("is_special".into(), Value::String(is_special.to_string()));
+    if is_special {
+        a.insert(
+            "special_address".into(),
+            special_address.unwrap_or(Value::Null),
+        );
+    }
     a.insert("live_cells_count".into(), sfield(m, "live_cells_count"));
     a.insert("mined_blocks_count".into(), sfield(m, "mined_blocks_count"));
     a.insert(
@@ -177,7 +185,7 @@ pub fn address_attrs(
         sfield(m, "average_deposit_time"),
     );
     a.insert("udt_accounts".into(), udt_accounts);
-    a.insert("lock_script".into(), Value::Null);
+    a.insert("lock_script".into(), lock_script);
     let interest: i128 = get_str(m, "interest").parse().unwrap_or(0);
     let unclaimed: i128 = get_str(m, "unclaimed_compensation").parse().unwrap_or(0);
     a.insert(

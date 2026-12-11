@@ -217,7 +217,22 @@ fn fiber_channel_item(m: &Map<String, Value>) -> Value {
         ],
     )
 }
-async fn fiber_node_item(s: &AppState, r: &Map<String, Value>, with_channels: bool) -> Value {
+async fn connected_node_ids(s: &AppState, nid: &str) -> Vec<Value> {
+    let rows = all_bound(s, "SELECT node1, node2 FROM fiber_graph_channels WHERE deleted_at IS NULL AND closed_transaction_id IS NULL AND (node1 = $1 OR node2 = $1)", &[txt(nid)]).await;
+    let mut out: Vec<Value> = Vec::new();
+    for r in &rows {
+        let other = if get_str(r, "node1") == nid {
+            r.get("node2").cloned().unwrap_or(Value::Null)
+        } else {
+            r.get("node1").cloned().unwrap_or(Value::Null)
+        };
+        if other != Value::String(nid.to_string()) && !out.contains(&other) {
+            out.push(other);
+        }
+    }
+    out
+}
+async fn fiber_node_item(s: &AppState, r: &Map<String, Value>, include_open_count: bool) -> Value {
     let mut o = match pickv(
         r,
         &[
@@ -227,10 +242,6 @@ async fn fiber_node_item(s: &AppState, r: &Map<String, Value>, with_channels: bo
             "peer_id",
             "timestamp",
             "chain_hash",
-            "connected_node_ids",
-            "last_updated_timestamp",
-            "deleted_at_timestamp",
-            "created_timestamp",
         ],
     ) {
         Value::Object(m) => m,
@@ -242,10 +253,97 @@ async fn fiber_node_item(s: &AppState, r: &Map<String, Value>, with_channels: bo
         Value::String(get_str(r, "auto_accept_min_ckb_funding_amount")),
     );
     let nid = get_str(r, "node_id");
-    let cap = one_bound(s, "SELECT COALESCE(sum(capacity),0) AS c FROM fiber_graph_channels WHERE deleted_at IS NULL AND (node1 = $1 OR node2 = $1)", &[txt(&nid)]).await.map(|x| get_str(&x, "c")).unwrap_or_else(|| "0".into());
-    o.insert("total_capacity".into(), Value::String(cap));
-    o.insert("udt_cfg_infos".into(), Value::Array(vec![]));
-    let _ = with_channels;
+    let nid_i: i64 = get_str(r, "id").parse().unwrap_or(-1);
+    let cap_row = one_bound(s, "SELECT COALESCE(sum(capacity),0) AS c, count(*)::text AS cnt FROM fiber_graph_channels WHERE deleted_at IS NULL AND closed_transaction_id IS NULL AND (node1 = $1 OR node2 = $1)", &[txt(&nid)]).await;
+    o.insert(
+        "total_capacity".into(),
+        Value::String(
+            cap_row
+                .as_ref()
+                .map(|x| get_str(x, "c"))
+                .unwrap_or_else(|| "0".into()),
+        ),
+    );
+    if include_open_count {
+        o.insert(
+            "open_channels_count".into(),
+            cap_row
+                .as_ref()
+                .and_then(|x| x.get("cnt").cloned())
+                .unwrap_or(Value::String("0".into())),
+        );
+    }
+    o.insert(
+        "connected_node_ids".into(),
+        Value::Array(connected_node_ids(s, &nid).await),
+    );
+    // last_updated_timestamp: max(node ts, channel update timestamps, closed tx block timestamps)
+    let mut candidates: Vec<i64> = vec![get_str(r, "timestamp").parse().unwrap_or(0)];
+    let chans = all_bound(s, "SELECT update_info_of_node1, update_info_of_node2, closed_transaction_id FROM fiber_graph_channels WHERE deleted_at IS NULL AND (node1 = $1 OR node2 = $1)", &[txt(&nid)]).await;
+    for c in &chans {
+        for col in ["update_info_of_node1", "update_info_of_node2"] {
+            if let Some(v) = c.get(col) {
+                let parsed: Option<Value> = match v {
+                    Value::String(st) => serde_json::from_str(st).ok(),
+                    other => Some(other.clone()),
+                };
+                if let Some(pv) = parsed {
+                    let ts = pv
+                        .get("timestamp")
+                        .map(|x| match x {
+                            Value::Number(n) => n.as_i64().unwrap_or(0),
+                            Value::String(s) => s.parse().unwrap_or(0),
+                            _ => 0,
+                        })
+                        .unwrap_or(0);
+                    if ts > 0 {
+                        candidates.push(ts);
+                    }
+                }
+            }
+        }
+        let ctid: i64 = get_str(c, "closed_transaction_id").parse().unwrap_or(-1);
+        if ctid > 0 {
+            if let Some(tx) = one_bound(
+                s,
+                "SELECT block_timestamp FROM ckb_transactions WHERE id = $1 LIMIT 1",
+                &[int(ctid)],
+            )
+            .await
+            {
+                candidates.push(get_str(&tx, "block_timestamp").parse().unwrap_or(0));
+            }
+        }
+    }
+    let last_updated = candidates.into_iter().max().unwrap_or(0);
+    o.insert(
+        "last_updated_timestamp".into(),
+        Value::String(last_updated.to_string()),
+    );
+    o.insert("deleted_at_timestamp".into(), Value::Null);
+    let created_ms: i64 = crate::v1::epoch_secs(r, "created_at").parse().unwrap_or(0) * 1000;
+    o.insert(
+        "created_timestamp".into(),
+        Value::String(created_ms.min(last_updated).to_string()),
+    );
+    // udt_cfg_infos from DB
+    let cfgs = all_bound(s, "SELECT u.full_name, u.symbol, u.decimal, u.icon_file, u.args, u.code_hash, u.hash_type, f.auto_accept_amount FROM fiber_udt_cfg_infos f JOIN udts u ON u.id = f.udt_id WHERE f.fiber_graph_node_id = $1 AND f.deleted_at IS NULL", &[int(nid_i)]).await;
+    let cfg_items: Vec<Value> = cfgs
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "full_name": c.get("full_name").cloned().unwrap_or(Value::Null),
+                "symbol": c.get("symbol").cloned().unwrap_or(Value::Null),
+                "decimal": c.get("decimal").cloned().unwrap_or(Value::Null),
+                "icon_file": c.get("icon_file").cloned().unwrap_or(Value::Null),
+                "args": c.get("args").cloned().unwrap_or(Value::Null),
+                "code_hash": c.get("code_hash").cloned().unwrap_or(Value::Null),
+                "hash_type": c.get("hash_type").cloned().unwrap_or(Value::Null),
+                "auto_accept_amount": c.get("auto_accept_amount").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    o.insert("udt_cfg_infos".into(), Value::Array(cfg_items));
     Value::Object(o)
 }
 fn token_collection_item(m: &Map<String, Value>) -> Value {
@@ -588,7 +686,7 @@ async fn nft_collections(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
 }
 async fn nft_collection_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     // id may be script hash (0x..) or numeric id
-    if let Some(r) = one_sql(&s, &format!("SELECT c.* FROM token_collections c LEFT JOIN type_scripts ts ON ts.id = c.type_script_id WHERE ts.script_hash = '0x{}' OR ts.script_hash = '{}' OR c.id = {} LIMIT 1", id.trim_start_matches("0x"), id.trim_start_matches("0x"), id.parse::<i64>().unwrap_or(-1))).await {
+    if let Some(r) = one_bound(&s, "SELECT c.* FROM token_collections c LEFT JOIN type_scripts ts ON ts.id = c.type_script_id WHERE ts.script_hash = $1 OR ts.script_hash = $2 OR c.id = $3 LIMIT 1", &[txt(&format!("0x{}", id.trim_start_matches("0x"))), txt(id.trim_start_matches("0x")), int(id.parse().unwrap_or(-1))]).await {
         return json(v2_data(token_collection_item(&r)));
     }
     e2(
@@ -1029,12 +1127,10 @@ async fn find_contracts(s: &AppState, q: &Q) -> Vec<Map<String, Value>> {
         "data" | "data1" | "data2" => "data_hash",
         _ => "type_hash",
     };
-    all(
+    all_bound(
         s,
-        &format!(
-            "SELECT * FROM contracts WHERE encode({col},'hex')='{}' LIMIT 100",
-            hex
-        ),
+        &format!("SELECT * FROM contracts WHERE encode({col},'hex') = $1 LIMIT 100"),
+        &[txt(hex)],
     )
     .await
 }
@@ -1043,19 +1139,46 @@ async fn script_general(State(s): State<AppState>, Query(q): Query<Q>) -> Respon
     if cs.is_empty() {
         return notfound();
     }
-    let data: Vec<Value> = cs.iter().map(|r| serde_json::json!({
-        "name": r.get("name").cloned().unwrap_or(Value::Null), "type_hash": r.get("type_hash").cloned().unwrap_or(Value::Null),
-        "data_hash": r.get("data_hash").cloned().unwrap_or(Value::Null), "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
-        "is_lock_script": r.get("is_lock_script").cloned().unwrap_or(Value::Null), "is_type_script": r.get("is_type_script").cloned().unwrap_or(Value::Null),
-        "rfc": r.get("rfc").cloned().unwrap_or(Value::Null), "website": r.get("website").cloned().unwrap_or(Value::Null),
-        "description": r.get("description").cloned().unwrap_or(Value::Null), "deprecated": r.get("deprecated").cloned().unwrap_or(Value::Null),
-        "verified": r.get("verified").cloned().unwrap_or(Value::Null), "source_url": r.get("source_url").cloned().unwrap_or(Value::Null),
-        "capacity_of_deployed_cells": "0", "capacity_of_referring_cells": get_str(r,"total_referring_cells_capacity"),
-        "count_of_transactions": r.get("ckb_transactions_count").cloned().unwrap_or(Value::Null),
-        "count_of_referring_cells": r.get("referring_cells_count").cloned().unwrap_or(Value::Null),
-        "script_out_point": Value::Null, "dep_type": r.get("dep_type").cloned().unwrap_or(Value::Null),
-        "is_zero_lock": r.get("is_zero_lock").cloned().unwrap_or(Value::Null), "is_deployed_cell_dead": false,
-    })).collect();
+    let mut data: Vec<Value> = Vec::new();
+    for r in &cs {
+        let deployed_id: i64 = get_str(r, "deployed_cell_output_id").parse().unwrap_or(-1);
+        let deployed = one_bound(
+            &s,
+            "SELECT capacity, status FROM cell_outputs WHERE id = $1 LIMIT 1",
+            &[int(deployed_id)],
+        )
+        .await;
+        let capacity_deployed = deployed
+            .as_ref()
+            .map(|d| get_str(d, "capacity"))
+            .unwrap_or_else(|| "0".into());
+        let is_dead = deployed
+            .as_ref()
+            .map(|d| get_i64(d, "status") == 1)
+            .unwrap_or(false);
+        let ccid: i64 = get_str(r, "contract_cell_id").parse().unwrap_or(-1);
+        let out_point = one_bound(
+            &s,
+            "SELECT tx_hash, cell_index FROM cell_outputs WHERE id = $1 LIMIT 1",
+            &[int(ccid)],
+        )
+        .await
+        .map(|c| format!("{}-{}", get_str(&c, "tx_hash"), get_i64(&c, "cell_index")))
+        .unwrap_or_default();
+        data.push(serde_json::json!({
+            "name": r.get("name").cloned().unwrap_or(Value::Null), "type_hash": r.get("type_hash").cloned().unwrap_or(Value::Null),
+            "data_hash": r.get("data_hash").cloned().unwrap_or(Value::Null), "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
+            "is_lock_script": r.get("is_lock_script").cloned().unwrap_or(Value::Null), "is_type_script": r.get("is_type_script").cloned().unwrap_or(Value::Null),
+            "rfc": r.get("rfc").cloned().unwrap_or(Value::Null), "website": r.get("website").cloned().unwrap_or(Value::Null),
+            "description": r.get("description").cloned().unwrap_or(Value::Null), "deprecated": r.get("deprecated").cloned().unwrap_or(Value::Null),
+            "verified": r.get("verified").cloned().unwrap_or(Value::Null), "source_url": r.get("source_url").cloned().unwrap_or(Value::Null),
+            "capacity_of_deployed_cells": capacity_deployed, "capacity_of_referring_cells": get_str(r, "total_referring_cells_capacity"),
+            "count_of_transactions": r.get("ckb_transactions_count").cloned().unwrap_or(Value::Null),
+            "count_of_referring_cells": r.get("referring_cells_count").cloned().unwrap_or(Value::Null),
+            "script_out_point": out_point, "dep_type": r.get("dep_type").cloned().unwrap_or(Value::Null),
+            "is_zero_lock": r.get("is_zero_lock").cloned().unwrap_or(Value::Null), "is_deployed_cell_dead": is_dead,
+        }));
+    }
     let resp = json(serde_json::json!({"data": data}));
     with_cache_control(
         resp,
@@ -1099,6 +1222,66 @@ async fn script_tx_item(s: &AppState, r: &Map<String, Value>) -> Value {
     let ins = crate::v1::display_cells_pub(s, r, true).await;
     let outs = crate::v1::display_cells_pub(s, r, false).await;
     let (wits, deps, hdeps) = crate::v1::tx_detail_parts(s, r).await;
+    let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
+    let id_list = |rows: Vec<Map<String, Value>>, col: &str| -> Value {
+        Value::Array(
+            rows.iter()
+                .map(|x| match x.get(col) {
+                    Some(Value::String(st)) => Value::String(st.clone()),
+                    Some(Value::Number(n)) => Value::Number(n.clone()),
+                    _ => Value::Null,
+                })
+                .collect(),
+        )
+    };
+    let contained_address_ids = id_list(
+        all_bound(
+            s,
+            "SELECT DISTINCT address_id FROM account_books WHERE ckb_transaction_id = $1",
+            &[int(txid)],
+        )
+        .await,
+        "address_id",
+    );
+    let contained_udt_ids = id_list(
+        all_bound(
+            s,
+            "SELECT udt_id FROM udt_transactions WHERE ckb_transaction_id = $1",
+            &[int(txid)],
+        )
+        .await,
+        "udt_id",
+    );
+    let dao_address_ids = id_list(
+        all_bound(
+            s,
+            "SELECT DISTINCT address_id FROM dao_events WHERE ckb_transaction_id = $1",
+            &[int(txid)],
+        )
+        .await,
+        "address_id",
+    );
+    let udt_address_ids = id_list(
+        all_bound(
+            s,
+            "SELECT address_id FROM address_udt_transactions WHERE ckb_transaction_id = $1",
+            &[int(txid)],
+        )
+        .await,
+        "address_id",
+    );
+    let ann = one_bound(s, "SELECT bt.txid FROM bitcoin_annotations ba JOIN bitcoin_vouts bv ON bv.ckb_transaction_id = ba.ckb_transaction_id JOIN bitcoin_transactions bt ON bt.id = bv.bitcoin_transaction_id WHERE ba.ckb_transaction_id = $1 LIMIT 1", &[int(txid)]).await;
+    let (is_rgb, rgb_txid) = match &ann {
+        Some(a) => (true, a.get("txid").cloned().unwrap_or(Value::Null)),
+        None => (false, Value::Null),
+    };
+    let has_btc_vout = one_bound(
+        s,
+        "SELECT id FROM bitcoin_vouts WHERE ckb_transaction_id = $1 LIMIT 1",
+        &[int(txid)],
+    )
+    .await
+    .is_some();
     serde_json::json!({
         "id": r.get("id").cloned().unwrap_or(Value::Null),
         "tx_hash": r.get("tx_hash").cloned().unwrap_or(Value::Null),
@@ -1110,15 +1293,15 @@ async fn script_tx_item(s: &AppState, r: &Map<String, Value>) -> Value {
         "header_deps": hdeps, "cell_deps": deps, "witnesses": wits,
         "live_cell_changes": r.get("live_cell_changes").cloned().unwrap_or(Value::Null),
         "capacity_involved": r.get("capacity_involved").cloned().unwrap_or(Value::Null),
-        "contained_address_ids": Value::Array(vec![]),
+        "contained_address_ids": contained_address_ids,
         "tags": r.get("tags").cloned().unwrap_or(Value::Null),
-        "contained_udt_ids": Value::Array(vec![]),
-        "dao_address_ids": Value::Array(vec![]),
-        "udt_address_ids": Value::Array(vec![]),
+        "contained_udt_ids": contained_udt_ids,
+        "dao_address_ids": dao_address_ids,
+        "udt_address_ids": udt_address_ids,
         "bytes": r.get("bytes").cloned().unwrap_or(Value::Null),
         "tx_status": match r.get("tx_status") { Some(Value::Number(n)) => Value::String(match n.as_i64() { Some(0) => "pending".into(), Some(1) => "proposed".into(), Some(2) => "committed".into(), Some(3) => "rejected".into(), _ => "committed".into() }), other => other.cloned().unwrap_or(Value::Null) },
         "display_inputs": ins, "display_outputs": outs,
-        "is_rgb_transaction": false, "is_btc_time_lock": false, "rgb_txid": Value::Null,
+        "is_rgb_transaction": is_rgb, "is_btc_time_lock": has_btc_vout, "rgb_txid": rgb_txid,
     })
 }
 
@@ -1159,14 +1342,14 @@ async fn script_cells(s: AppState, q: Q, deployed: bool) -> Response {
             .iter()
             .map(|r| get_str(r, "deployed_cell_output_id"))
             .collect();
-        let rows = all(
+        let rows = all_bound(
             &s,
             &format!(
-                "SELECT * FROM cell_outputs WHERE id IN ({}) ORDER BY id DESC LIMIT {} OFFSET {}",
-                ids.join(","),
+                "SELECT * FROM cell_outputs WHERE id = ANY($1) ORDER BY id DESC LIMIT {} OFFSET {}",
                 per,
                 (page - 1).max(0) * per
             ),
+            &[int_list(&ids)],
         )
         .await;
         let resp = json(
@@ -1306,12 +1489,7 @@ async fn pf_statistics(
         Err(r) => return r,
     };
     let ids = pf_user_address_ids(&s, &uuid_str).await;
-    let id_list = if ids.is_empty() {
-        "-1".to_string()
-    } else {
-        ids.join(",")
-    };
-    let agg = one_sql(&s, &format!("SELECT COALESCE(sum(balance),0) AS capacity, COALESCE(sum(balance_occupied),0) AS occupied_capacity, COALESCE(sum(dao_deposit),0) AS dao_deposit, COALESCE(sum(interest),0) AS interest, COALESCE(sum(unclaimed_compensation),0) AS unclaimed FROM addresses WHERE id IN ({id_list})")).await.unwrap_or_default();
+    let agg = one_bound(&s, "SELECT COALESCE(sum(balance),0) AS capacity, COALESCE(sum(balance_occupied),0) AS occupied_capacity, COALESCE(sum(dao_deposit),0) AS dao_deposit, COALESCE(sum(interest),0) AS interest, COALESCE(sum(unclaimed_compensation),0) AS unclaimed FROM addresses WHERE id = ANY($1)", &[int_list(&ids)]).await.unwrap_or_default();
     let comp: i128 = get_str(&agg, "interest").parse().unwrap_or(0)
         + get_str(&agg, "unclaimed").parse().unwrap_or(0);
     let _ = q;
@@ -1336,14 +1514,10 @@ async fn pf_udt_accounts(
         Err(r) => return r,
     };
     let ids = pf_user_address_ids(&s, &uuid_str).await;
-    let where_c = if ids.is_empty() {
-        "1=0".to_string()
-    } else {
-        format!("address_id IN ({})", ids.join(","))
-    };
-    let rows = all(
+    let rows = all_bound(
         &s,
-        &format!("SELECT * FROM udt_accounts WHERE {} LIMIT 1000", where_c),
+        "SELECT * FROM udt_accounts WHERE address_id = ANY($1) LIMIT 1000",
+        &[int_list(&ids)],
     )
     .await;
     let _ = q;
@@ -1366,8 +1540,8 @@ async fn pf_txs(State(s): State<AppState>, headers: HeaderMap, Query(q): Query<Q
     if ids.is_empty() {
         return json(v2_list(vec![], 0, per));
     }
-    let rows = all(&s, &format!("SELECT DISTINCT t.* FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id=t.id WHERE ab.address_id IN ({}) ORDER BY t.id DESC LIMIT {} OFFSET {}", ids.join(","), per, (page-1).max(0)*per)).await;
-    let total = count_sql(&s, &format!("SELECT count(DISTINCT ab.ckb_transaction_id) FROM account_books ab WHERE ab.address_id IN ({})", ids.join(","))).await;
+    let rows = all_bound(&s, &format!("SELECT DISTINCT t.* FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = ANY($1) ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[int_list(&ids)]).await;
+    let total = count_bound(&s, "SELECT count(DISTINCT ab.ckb_transaction_id) AS c FROM account_books ab WHERE ab.address_id = ANY($1)", &[int_list(&ids)]).await;
     let resp = json(v2_list(rows.iter().map(generic_v2).collect(), total, per));
     with_cache_control(
         resp,
@@ -1380,12 +1554,7 @@ async fn pf_txs_csv(State(s): State<AppState>, headers: HeaderMap) -> Response {
         Err(r) => return r,
     };
     let ids = pf_user_address_ids(&s, &uuid_str).await;
-    let id_list = if ids.is_empty() {
-        "-1".to_string()
-    } else {
-        ids.join(",")
-    };
-    let rows = all(&s, &format!("SELECT DISTINCT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id IN ({}) ORDER BY t.block_number DESC, t.tx_index DESC LIMIT 50000", id_list)).await;
+    let rows = all_bound(&s, "SELECT DISTINCT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = ANY($1) ORDER BY t.block_number DESC, t.tx_index DESC LIMIT 50000", &[int_list(&ids)]).await;
     fn ckb(v: &str) -> String {
         let n: i128 = v.parse().unwrap_or(0);
         let s = format!("{}.{:08}", n / 100_000_000, (n % 100_000_000).abs());
@@ -1584,7 +1753,7 @@ async fn fiber_graph_nodes(State(s): State<AppState>, Query(q): Query<Q>) -> Res
         Ok((rows, total)) => {
             let mut items = Vec::new();
             for r in &rows {
-                items.push(fiber_node_item(&s, r, false).await);
+                items.push(fiber_node_item(&s, r, true).await);
             }
             json(
                 serde_json::json!({"data": {"fiber_graph_nodes": items}, "meta": {"total": total, "page_size": per}}),
@@ -1599,7 +1768,11 @@ async fn fiber_node_addresses(State(s): State<AppState>) -> Response {
         "SELECT node_id, addresses FROM fiber_graph_nodes WHERE deleted_at IS NULL",
     )
     .await;
-    let data: Vec<Value> = rows.iter().map(|r| serde_json::json!({"node_id": r.get("node_id").cloned().unwrap_or(Value::Null), "addresses": r.get("addresses").cloned().unwrap_or(Value::Null), "connections": Value::Array(vec![])})).collect();
+    let mut data: Vec<Value> = Vec::new();
+    for r in &rows {
+        let nid = get_str(r, "node_id");
+        data.push(serde_json::json!({"node_id": r.get("node_id").cloned().unwrap_or(Value::Null), "addresses": r.get("addresses").cloned().unwrap_or(Value::Null), "connections": connected_node_ids(&s, &nid).await}));
+    }
     json(serde_json::json!({"data": data}))
 }
 async fn fiber_graph_node_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
@@ -1640,7 +1813,7 @@ async fn fiber_node_x(s: AppState, id: String, q: Q, kind: &str) -> Response {
     };
     if kind == "channels" {
         let rows = all_bound(&s, "SELECT * FROM fiber_graph_channels WHERE deleted_at IS NULL AND (node1 = $1 OR node2 = $1) ORDER BY id DESC LIMIT $2 OFFSET $3", &[txt(&id), int(per), int((page-1).max(0)*per)]).await;
-        let total = count_sql(&s, &format!("SELECT count(*) FROM fiber_graph_channels WHERE deleted_at IS NULL AND (node1 = {} OR node2 = {})", lit(&id), lit(&id))).await;
+        let total = count_bound(&s, "SELECT count(*) AS c FROM fiber_graph_channels WHERE deleted_at IS NULL AND (node1 = $1 OR node2 = $1)", &[txt(&id)]).await;
         let items: Vec<Value> = rows
             .iter()
             .map(|r| {

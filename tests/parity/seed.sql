@@ -10,7 +10,7 @@ TRUNCATE account_books, address_udt_transactions, udt_transactions, cell_data, c
   fiber_peers, fiber_graph_nodes, fiber_channels, fiber_graph_channels, fiber_statistics,
   bitcoin_addresses, bitcoin_transactions, bitcoin_statistics, rgbpp_assets_statistics,
   udt_hourly_statistics, omiga_inscription_infos,
-  bitcoin_address_mappings, bitcoin_annotations, bitcoin_vouts, fiber_transactions, ssri_contracts CASCADE;
+  bitcoin_address_mappings, bitcoin_annotations, bitcoin_vouts, fiber_transactions, ssri_contracts, fiber_udt_cfg_infos CASCADE;
 
 INSERT INTO lock_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at)
 VALUES (1, decode('aabb','hex'), decode('0101010101010101010101010101010101010101010101010101010101010101','hex'), 'type', '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', now(), now());
@@ -49,8 +49,8 @@ INSERT INTO udt_holder_allocations (id, udt_id, btc_holder_count, ckb_holder_cou
 INSERT INTO omiga_inscription_infos (id, code_hash, hash_type, args, decimal, name, symbol, udt_hash, mint_status, udt_id, created_at, updated_at)
 VALUES (1, decode('0303030303030303030303030303030303030303030303030303030303030303','hex'), 'type', decode('99','hex'), 0, 'Omiga', 'OMG', decode('4444444444444444444444444444444444444444444444444444444444444444','hex'), 0, 1, now(), now());
 
-INSERT INTO contracts (id, hash_type, name, description, verified, deprecated, ckb_transactions_count, referring_cells_count, total_referring_cells_capacity, addresses_count, type_hash, data_hash, deployed_cell_output_id, is_type_script, is_lock_script, deployed_block_timestamp, created_at, updated_at)
-VALUES (1, 'type', 'Test Contract', 'test', true, false, 1, 1, 7000000000, 1, decode('1111111111111111111111111111111111111111111111111111111111111111','hex'), decode('5555555555555555555555555555555555555555555555555555555555555555','hex'), 1, true, false, 1700000000000, now(), now());
+INSERT INTO contracts (id, hash_type, name, description, verified, deprecated, ckb_transactions_count, referring_cells_count, total_referring_cells_capacity, addresses_count, type_hash, data_hash, deployed_cell_output_id, is_type_script, is_lock_script, deployed_block_timestamp, contract_cell_id, created_at, updated_at)
+VALUES (1, 'type', 'Test Contract', 'test', true, false, 1, 1, 7000000000, 1, decode('1111111111111111111111111111111111111111111111111111111111111111','hex'), decode('5555555555555555555555555555555555555555555555555555555555555555','hex'), 1, true, false, 1700000000000, 1, now(), now());
 INSERT INTO cell_deps_out_points (id, tx_hash, cell_index, deployed_cell_output_id, contract_cell_id, created_at, updated_at)
 VALUES (1, decode('cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd','hex'), 1, 1, 1, now(), now());
 INSERT INTO dao_contracts (id, total_deposit, depositors_count, created_at, updated_at) VALUES (1, 500000000, 1, now(), now());
@@ -94,4 +94,5 @@ INSERT INTO fiber_transactions (id, fiber_peer_id, fiber_channel_id, ckb_transac
 INSERT INTO ssri_contracts (id, contract_id, methods, is_udt, code_hash, hash_type, created_at, updated_at)
 VALUES (1, 1, ARRAY['udt_name'], true, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', now(), now());
 UPDATE fiber_graph_channels SET channel_outpoint = 'outpoint-seed-1', node1 = 'node-seed-1', node2 = 'node-seed-2', chain_hash = '0x00', capacity = 100, created_timestamp = 1700000000 WHERE id = 1;
+INSERT INTO fiber_udt_cfg_infos (id, fiber_graph_node_id, udt_id, auto_accept_amount, created_at, updated_at) VALUES (1, 1, 1, 100, now(), now());
 COMMIT;
