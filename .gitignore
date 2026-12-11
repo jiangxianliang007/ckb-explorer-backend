@@ -1,0 +1,6 @@
+/target
+.env
+.env.local
+*.log
+diff.jsonl
+/tmp/pgdata-test/

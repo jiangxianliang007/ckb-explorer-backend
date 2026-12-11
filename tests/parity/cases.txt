@@ -1,0 +1,16 @@
+# METHOD PATH — one per line; used by parity-diff against live Rails & Rust
+GET /
+GET /api/v1/blocks?page=1&page_size=10
+GET /api/v1/blocks/download_csv
+GET /api/v1/transactions?page=1&page_size=10
+GET /api/v1/statistics
+GET /api/v1/market_data
+GET /api/v1/nets
+GET /api/v2/pending_transactions/count
+GET /api/v2/scripts?page=1&page_size=10
+GET /api/v2/dao_events?page=1&page_size=10
+GET /api/v2/rgb_transactions?page=1&page_size=10
+GET /api/v2/fiber/peers
+GET /api/v2/fiber/graph_nodes
+GET /api/v2/nft/transfers/download_csv
+GET /api/v2/statistics/transaction_fees

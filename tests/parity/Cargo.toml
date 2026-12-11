@@ -1,0 +1,23 @@
+[package]
+name = "parity"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "parity-diff"
+path = "src/main.rs"
+[[bin]]
+name = "diff-sidecar"
+path = "src/sidecar.rs"
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

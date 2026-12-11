@@ -1,0 +1,260 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use ckb_explorer_api::{build_router, state::AppState};
+use tower::ServiceExt;
+
+fn app() -> axum::Router {
+    build_router(AppState::for_tests(None))
+}
+fn v1_req(method: &str, uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/vnd.api+json")
+        .header("accept", "application/vnd.api+json")
+        .body(Body::empty())
+        .unwrap()
+}
+fn plain(method: &str, uri: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap()
+}
+async fn body_json(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+}
+async fn body_text(resp: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[tokio::test]
+async fn homepage_and_404() {
+    let r = app().oneshot(plain("GET", "/")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert!(v["message"].as_str().unwrap().contains("ckb-explorer"));
+    let r = app().oneshot(plain("GET", "/nope")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(r).await["message"], "Not Found");
+}
+#[tokio::test]
+async fn static_files_exact() {
+    let r = app().oneshot(plain("GET", "/api_doc.html")).await.unwrap();
+    assert_eq!(
+        body_text(r).await,
+        "<meta http-equiv=\"refresh\" content=\"0; url=https://onnhbgvkmy.apifox.cn/\">\n"
+    );
+    let r = app().oneshot(plain("GET", "/robots.txt")).await.unwrap();
+    assert!(body_text(r)
+        .await
+        .starts_with("# See http://www.robotstxt.org/robotstxt.html"));
+    let r = app()
+        .oneshot(plain("GET", "/maintenance.json"))
+        .await
+        .unwrap();
+    assert_eq!(
+        body_text(r).await,
+        "{\"error\":\"Service Unavailable\",\"message\":{{ reason }}}"
+    );
+}
+#[tokio::test]
+async fn v1_header_enforcement() {
+    let r = app().oneshot(plain("GET", "/api/v1/blocks")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let v = body_json(r).await;
+    assert_eq!(v["errors"][0]["code"], 1001);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/blocks")
+        .header("content-type", "application/vnd.api+json")
+        .header("accept", "application/json")
+        .body(Body::empty())
+        .unwrap();
+    let r = app().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 1002);
+    // V2 has no such check
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/pending_transactions/count"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+#[tokio::test]
+async fn v1_blocks_list_and_sort() {
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/blocks?page=1&page_size=10"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["meta"]["total"], 0);
+    assert!(v["data"].is_array());
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/blocks?sort=bogus.desc"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_text(r).await, "");
+}
+#[tokio::test]
+async fn v1_validation_errors() {
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/blocks/notanumber"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 1003);
+    let hash = format!("0x{}", "ab".repeat(32));
+    let r = app()
+        .oneshot(v1_req("GET", &format!("/api/v1/blocks/{hash}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 1004);
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/transactions/xyz"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 1005);
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/statistics/bogus"))
+        .await
+        .unwrap();
+    assert_eq!(body_json(r).await["errors"][0]["code"], 1019);
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/nets/bogus"))
+        .await
+        .unwrap();
+    assert_eq!(body_json(r).await["errors"][0]["code"], 1020);
+}
+#[tokio::test]
+async fn v1_skip_header_routes() {
+    let r = app()
+        .oneshot(plain("GET", "/api/v1/external/stats/tip_block_number"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = app()
+        .oneshot(plain("GET", "/api/v1/external/stats/other"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let r = app()
+        .oneshot(plain("GET", "/api/v1/market_data"))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+}
+#[tokio::test]
+async fn v1_csv_headers() {
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/blocks/download_csv"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cd = r
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cd.contains("blocks.csv"), "{cd}");
+    let ct = r.headers().get("content-type").unwrap().to_str().unwrap();
+    assert!(ct.contains("text/csv"), "{ct}");
+    assert!(body_text(r).await.starts_with("number,block_hash"));
+}
+#[tokio::test]
+async fn v2_portfolio_jwt_flow_no_db() {
+    // statistics without JWT -> 400 code 2006
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/portfolio/statistics"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 2006);
+    // session with non-hex message -> 2003
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/portfolio/sessions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"address":"ckb1xyz","message":"zz","signature":"abcd"}"#,
+        ))
+        .unwrap();
+    let r = app().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 2003);
+    // valid session -> jwt
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/portfolio/sessions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"address":"ckb1xyz","message":"aabb","signature":"ccdd"}"#,
+        ))
+        .unwrap();
+    let r = app().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    let jwt = v["jwt"].as_str().unwrap();
+    assert_eq!(jwt.split('.').count(), 3);
+    // use jwt on statistics (no DB -> accepted, address_count 0)
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/v2/portfolio/statistics")
+        .header("authorization", format!("Bearer {jwt}"))
+        .body(Body::empty())
+        .unwrap();
+    let r = app().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+#[tokio::test]
+async fn v2_fiber_and_das_and_csv() {
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/fiber/peers/missing"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(r).await["errors"][0]["code"], 2011);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/das_accounts")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"addresses":[]}"#))
+        .unwrap();
+    let r = app().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await, serde_json::json!({}));
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/nft/transfers/download_csv"))
+        .await
+        .unwrap();
+    let cd = r
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cd.contains("token_transfers.csv"), "{cd}");
+}
+#[tokio::test]
+async fn v2_pending_count_shape() {
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/pending_transactions/count"))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["data"], 0);
+}

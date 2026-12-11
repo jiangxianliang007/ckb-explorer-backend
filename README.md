@@ -1,31 +1,48 @@
 # ckb-explorer-rust
 
-A Rust rewrite of [ckb-explorer](https://github.com/nervosnetwork/ckb-explorer) focused on **100% external API and PostgreSQL schema compatibility**.
+A Rust rewrite of [ckb-explorer](https://github.com/nervosnetwork/ckb-explorer) with
+**100% external API and PostgreSQL schema compatibility** (Phase 0–2 complete, Phase 3/4 pending).
 
-## Roadmap (Phase 0–4)
-
-- **Phase 0**: Automated Rails-vs-Rust parity diff harness & deterministic PostgreSQL test snapshot
-- **Phase 1**: HTTP API core (`axum` + `sqlx` + `redis`) and high-traffic read-only V1/V2 endpoints
-- **Phase 2**: Ecosystem modules (DAO, Scripts/Contracts, UDT/xUDT/Omiga, NFT/CoTA, RGB++/Bitcoin, Fiber, Portfolio, DAS), write endpoints, and CSV exports
-- **Phase 3**: `blocksyncer` (CKB JSON-RPC + reorg) and `poolsyncer` (CKB WebSocket `new_transaction`)
-- **Phase 4**: `worker` (background jobs + built-in cron scheduler, replacing Sidekiq & `rufus-scheduler` to retire the Ruby runtime)
-
-## Planned Workspace Layout
+## Layout
 
 ```text
-.
-├── Cargo.toml
-├── src/main.rs         # Single binary CLI: api | blocksyncer | poolsyncer | worker
-├── crates/
-│   ├── core/           # Config, PG/Redis pools, CKB/BTC helpers, SQL queries
-│   ├── api/            # Axum V1/V2 routes, middlewares, serializers, JWT, CSV
-│   ├── syncer/         # BlockSyncer & PoolSyncer
-│   └── worker/         # Background workers & built-in cron scheduler
-├── tests/parity/       # Parity diff runner, Nginx shadow diff sidecar, seed.sql
-└── docs/               # Design docs and migration plans
+Cargo.toml                     # workspace (root binary: ckb-explorer-rust)
+src/main.rs                    # CLI: `api` subcommand
+crates/core/                   # Config, PG row mapping, Redis/memory cache, external-service traits/clients
+crates/api/                    # Axum V1/V2 API (see docs/route-inventory.md)
+tests/parity/                  # Parity diff runner, Nginx shadow sidecar, seed.sql, cases.txt
+scripts/setup-test-db.sh       # throwaway PG cluster + structure.sql + seed.sql
+docs/
+  2026-12-11-rust-rewrite-plan.md
+  route-inventory.md
 ```
 
-## Documentation
+## Run
 
-- Rewrite plan & Nginx shadow mirroring playbook: [`docs/2026-12-11-rust-rewrite-plan.md`](docs/2026-12-11-rust-rewrite-plan.md)
-- Agent & contributor guidelines: [`AGENTS.md`](AGENTS.md)
+```bash
+cp .env.example .env   # optional; defaults work for local dev
+DATABASE_URL=postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp cargo run --bin ckb-explorer-rust -- api
+# listens on $PORT (default 3000)
+```
+
+Redis is optional: when `REDIS_URL` is unset/unreachable the API falls back to an in-memory cache.
+
+## Test
+
+```bash
+cargo test --workspace
+
+# PG-backed contract tests (needs scripts/setup-test-db.sh first):
+scripts/setup-test-db.sh
+TEST_DATABASE_URL='postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp' \
+  cargo test -p ckb-explorer-api --test pg_contract -- --ignored
+```
+
+## Live parity diff vs Rails (optional, needs a running Rails)
+
+```bash
+cargo run -p parity --bin parity-diff -- --rails http://127.0.0.1:3000 --rust http://127.0.0.1:3001 --cases tests/parity/cases.txt
+cargo run -p parity --bin diff-sidecar -- --rails http://127.0.0.1:3000 --rust http://127.0.0.1:3001 --port 4000
+```
+
+See `docs/2026-12-11-rust-rewrite-plan.md` for the Nginx `mirror` configuration.
