@@ -632,6 +632,8 @@ async fn stats_tx_fees(State(s): State<AppState>) -> Response {
     )
 }
 async fn stats_contract_dist(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    // Rails: Contract.active (+ optional type_hash filter)
+    let active = "addresses_count != 0 AND total_referring_cells_capacity != 0 AND ckb_transactions_count != 0";
     let hashes: Vec<String> = q
         .get("code_hashes")
         .map(|h| {
@@ -644,35 +646,73 @@ async fn stats_contract_dist(State(s): State<AppState>, Query(q): Query<Q>) -> R
     let rows = if hashes.is_empty() {
         all_bound(
             &s,
-            "SELECT * FROM contracts WHERE verified = true LIMIT 1000",
+            &format!("SELECT * FROM contracts WHERE {active} LIMIT 1000"),
             &[],
         )
         .await
     } else {
-        all_bound(&s, "SELECT * FROM contracts WHERE verified = true AND encode(type_hash,'hex') = ANY($1) LIMIT 1000", &[text_list(&hashes)]).await
+        all_bound(&s, &format!("SELECT * FROM contracts WHERE {active} AND encode(type_hash,'hex') = ANY($1) LIMIT 1000"), &[text_list(&hashes)]).await
     };
     fn ckb_amount_json(shannon: &str) -> Value {
-        let n: i128 = shannon.parse().unwrap_or(0);
-        let int_part = n / 100_000_000;
-        let frac = (n % 100_000_000).abs();
-        if frac == 0 {
-            return serde_json::json!(int_part);
+        // Exact decimal: value = shannon / 10^8 truncated to 8 dp, rendered as JSON number (no f64).
+        let (neg, s) = if let Some(rest) = shannon.trim().strip_prefix('-') {
+            (true, rest)
+        } else {
+            (false, shannon.trim())
+        };
+        let (int_part, frac_part) = match s.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (s, ""),
+        };
+        let mut digits = format!("{}{}", int_part, frac_part);
+        while digits.len() > 1 && digits.starts_with('0') {
+            digits.remove(0);
         }
-        let mut s = format!("{}.{:08}", int_part, frac);
-        while s.ends_with('0') {
-            s.pop();
+        if digits.is_empty() {
+            digits = "0".into();
         }
-        s.parse::<f64>()
-            .map(|f| serde_json::json!(f))
-            .unwrap_or(Value::String(s))
+        let shift = frac_part.len() + 8; // decimal places to shift left
+        let point_pos = digits.len() as i64 - shift as i64;
+        let (ip, fp_raw) = if point_pos <= 0 {
+            (
+                "0".to_string(),
+                format!("{}{}", "0".repeat((-point_pos) as usize), digits),
+            )
+        } else {
+            let pp = point_pos as usize;
+            (digits[..pp].to_string(), digits[pp..].to_string())
+        };
+        let mut frac = fp_raw.chars().take(8).collect::<String>();
+        while frac.ends_with('0') {
+            frac.pop();
+        }
+        let num_str = if frac.is_empty() {
+            format!("{}{ip}", if neg { "-" } else { "" })
+        } else {
+            format!("{}{}.{}", if neg { "-" } else { "" }, ip, frac)
+        };
+        num_str
+            .parse::<serde_json::Number>()
+            .map(Value::Number)
+            .unwrap_or_else(|_| serde_json::json!(0))
     }
     let data: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let (code_hash, hash_type) = match r.get("type_hash") {
+                Some(v) if !v.is_null() && v.as_str().map(|x| !x.is_empty()).unwrap_or(true) => (
+                    r.get("type_hash").cloned().unwrap_or(Value::Null),
+                    Value::String("type".into()),
+                ),
+                _ => (
+                    r.get("data_hash").cloned().unwrap_or(Value::Null),
+                    r.get("hash_type").cloned().unwrap_or(Value::Null),
+                ),
+            };
             serde_json::json!({
                 "name": r.get("name").cloned().unwrap_or(Value::Null),
-                "code_hash": r.get("type_hash").cloned().unwrap_or(Value::Null),
-                "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
+                "code_hash": code_hash,
+                "hash_type": hash_type,
                 "tx_count": r.get("ckb_transactions_count").cloned().unwrap_or(Value::Null),
                 "h24_tx_count": r.get("h24_ckb_transactions_count").cloned().unwrap_or(Value::Null),
                 "ckb_amount": ckb_amount_json(&get_str(r, "total_referring_cells_capacity")),
@@ -904,7 +944,10 @@ async fn cota_token_claimed(
     Path(ids): Path<(String, String)>,
     Query(q): Query<Q>,
 ) -> Response {
-    let lock_script = q.get("lock_script").cloned().unwrap_or_default();
+    let lock_script = q
+        .get("owner")
+        .map(|o| ckb_explorer_core::external::address_to_lock_hash(o))
+        .unwrap_or_else(|| q.get("lock_script").cloned().unwrap_or_default());
     let token_index = ids.1.parse::<i64>().unwrap_or(0);
     match s.cota.call("is_claimed", serde_json::json!({"cota_id": ids.0, "lock_script": lock_script, "token_index": format!("0x{token_index:x}")})).await {
         Ok(v) if v != serde_json::json!({}) => json(v),
@@ -916,7 +959,10 @@ async fn cota_token_sender(
     Path(ids): Path<(String, String)>,
     Query(q): Query<Q>,
 ) -> Response {
-    let lock_script = q.get("lock_script").cloned().unwrap_or_default();
+    let lock_script = q
+        .get("owner")
+        .map(|o| ckb_explorer_core::external::address_to_lock_hash(o))
+        .unwrap_or_else(|| q.get("lock_script").cloned().unwrap_or_default());
     let token_index = ids.1.parse::<i64>().unwrap_or(0);
     match s.cota.call("get_cota_nft_sender", serde_json::json!({"cota_id": ids.0, "lock_script": lock_script, "token_index": format!("0x{token_index:x}")})).await {
         Ok(v) if v != serde_json::json!({}) => json(v),
@@ -927,20 +973,17 @@ async fn cota_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     generic_list(&s, &q, "ckb_transactions", "id", "").await
 }
 async fn cota_issuer_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    match one_bound(
-        &s,
-        "SELECT * FROM addresses WHERE encode(address_hash,'hex') = $1 LIMIT 1",
-        &[txt(&hex::encode(id.as_bytes()))],
-    )
-    .await
+    let lock_hash = ckb_explorer_core::external::address_to_lock_hash(&id);
+    match s
+        .cota
+        .call(
+            "get_issuer_info",
+            serde_json::json!({"lock_script": lock_hash}),
+        )
+        .await
     {
-        Some(r) => json(v2_data(generic_v2(&r))),
-        None => e2(
-            2009,
-            "address not found",
-            "No address found by given address hash or lock hash",
-            404,
-        ),
+        Ok(v) => json(v),
+        Err(_) => json(serde_json::json!({})),
     }
 }
 async fn coll_item_transfers(
@@ -964,9 +1007,31 @@ async fn coll_item_transfer_show(
     let _ = iid;
     generic_show(&s, "token_transfers", "id", &tid).await
 }
-async fn cota_issuer_minted(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let rows = all_bound(&s, "SELECT * FROM token_items ti JOIN addresses a ON a.id = ti.owner_id WHERE encode(a.address_hash,'hex') = $1 LIMIT 100", &[txt(&hex::encode(id.as_bytes()))]).await;
-    json(v2_data(Value::Array(rows.iter().map(generic_v2).collect())))
+async fn cota_issuer_minted(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    let lock_hash = ckb_explorer_core::external::address_to_lock_hash(&id);
+    // Legacy get_mint_cota_nft sends method "is_claimed" with {lock_script,page,page_size}
+    let page = q.get("page").cloned().unwrap_or_default();
+    let page_size = q.get("page_size").cloned().unwrap_or_default();
+    match s
+        .cota
+        .call(
+            "is_claimed",
+            serde_json::json!({"lock_script": lock_hash, "page": page, "page_size": page_size}),
+        )
+        .await
+    {
+        Ok(v) => json(serde_json::json!({
+            "data": v.get("nfts").cloned().unwrap_or(Value::Null),
+            "pagination": {"total": v.get("total").cloned().unwrap_or(Value::Null), "page_size": v.get("page_size").cloned().unwrap_or(Value::Null)}
+        })),
+        Err(_) => json(
+            serde_json::json!({"data": Value::Null, "pagination": {"total": Value::Null, "page_size": Value::Null}}),
+        ),
+    }
 }
 
 // ---------- RGB / Bitcoin ----------

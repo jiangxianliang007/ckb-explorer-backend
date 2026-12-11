@@ -12,7 +12,7 @@ use ckb_explorer_core::external::{HttpExternal, Mailer};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Default)]
@@ -103,7 +103,48 @@ async fn all_routes_against_seeded_pg() {
         .mount(&das_server)
         .await;
     let btc_server = rpc_server(json!({"txid":"abc123","vin":[]})).await;
-    let cota_server = rpc_server(json!(true)).await;
+    let cota_server = {
+        let s = MockServer::start().await;
+        let rpc = |result: serde_json::Value| {
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc":"2.0","id":1,"result":result}))
+        };
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("get_issuer_info"))
+            .respond_with(rpc(json!({"cota_id":"0x1234","issuer_lock_hash":"0x00"})))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("get_cota_nft_sender"))
+            .respond_with(rpc(json!({"sender":"0xabc"})))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("is_claimed"))
+            .and(body_string_contains("token_index"))
+            .respond_with(rpc(json!(true)))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("is_claimed"))
+            .and(body_string_contains("\"page\""))
+            .respond_with(rpc(
+                json!({"nfts":[{"token_index":"0x01"}],"total":1,"page_size":10}),
+            ))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("get_aggregator_info"))
+            .respond_with(rpc(json!({"version":"v0.7.2"})))
+            .mount(&s)
+            .await;
+        s
+    };
     let fiber_server = rpc_server(json!({})).await;
     let ssri_server = rpc_server(json!("0x54657374546f6b656e")).await;
     let ckb_server = rpc_server(json!({"version":"0.110.0","node_id":"QmMock","addresses":["127.0.0.1:8115"],"active":true})).await;
@@ -768,6 +809,76 @@ async fn all_routes_against_seeded_pg() {
             None => failures.borrow_mut().push(format!(
                 "contract_resource_distributed missing Test Contract: {body}"
             )),
+        }
+    }
+
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2(
+                "GET",
+                &format!("/api/v2/nft/cota/issuers/{SEED_ADDR}"),
+                None,
+                None,
+            ),
+        )
+        .await;
+        if !body.contains("0x1234") {
+            failures
+                .borrow_mut()
+                .push(format!("cota issuer show not aggregator verbatim: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v2(
+                "GET",
+                &format!("/api/v2/nft/cota/issuers/{SEED_ADDR}/minted?page=1&page_size=10"),
+                None,
+                None,
+            ),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if v["data"][0]["token_index"] != serde_json::json!("0x01")
+            || v["pagination"]["total"] != serde_json::json!(1)
+        {
+            failures
+                .borrow_mut()
+                .push(format!("cota minted shape mismatch: {body}"));
+        }
+    }
+    {
+        let (_s, body) = status_and_text(
+            &app,
+            v1("GET", "/api/v1/transactions?page=1&page_size=10", None),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let any_rgb = v["data"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .any(|x| x["attributes"]["is_rgb_transaction"] == serde_json::json!(true))
+            })
+            .unwrap_or(false);
+        if !any_rgb {
+            failures.borrow_mut().push(format!(
+                "v1 tx list missing is_rgb_transaction=true item: {body}"
+            ));
+        }
+        let any_btc = v["data"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .any(|x| x["attributes"]["is_btc_time_lock"] == serde_json::json!(true))
+            })
+            .unwrap_or(false);
+        if !any_btc {
+            failures.borrow_mut().push(format!(
+                "v1 tx list missing is_btc_time_lock=true item: {body}"
+            ));
         }
     }
 

@@ -127,8 +127,22 @@ async fn address_txs(
     let rows = all_bound(s, &format!("SELECT t.* FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[int(aid)]).await;
     (rows, total)
 }
-fn txs_json(rows: Vec<Map<String, Value>>, page: i64, per: i64, total: i64) -> Response {
-    let items = rows.iter().map(|r| (row_id(r), tx_list_attrs(r))).collect();
+async fn txs_json(
+    s: &AppState,
+    rows: Vec<Map<String, Value>>,
+    page: i64,
+    per: i64,
+    total: i64,
+) -> Response {
+    let mut items = Vec::new();
+    for r in &rows {
+        let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
+        let (is_rgb, is_btc, rgb_txid, rgb_step) = tx_rgb_flags_pub(s, txid).await;
+        items.push((
+            row_id(r),
+            tx_list_attrs(r, is_rgb, is_btc, rgb_txid, rgb_step),
+        ));
+    }
     json(v1_list(items, "ckb_transaction", meta_v1(page, per, total)))
 }
 pub(crate) async fn display_cells(
@@ -232,7 +246,7 @@ async fn tx_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
         Err(e) => return err(e),
     };
     match page_rows(&s, "ckb_transactions", "id", false, page, per, "").await {
-        Ok((rows, total)) => txs_json(rows, page, per, total),
+        Ok((rows, total)) => txs_json(&s, rows, page, per, total).await,
         Err(_) => err_empty_404(),
     }
 }
@@ -256,9 +270,9 @@ async fn tx_query(
             Ok(a) => {
                 let aid = get_str(&a, "id");
                 let (rows, total) = address_txs(&s, &aid, page, per).await;
-                return txs_json(rows, page, per, total);
+                return txs_json(&s, rows, page, per, total).await;
             }
-            Err(_) => return txs_json(vec![], page, per, 0),
+            Err(_) => return txs_json(&s, vec![], page, per, 0).await,
         }
     }
     match page_rows(
@@ -272,7 +286,7 @@ async fn tx_query(
     )
     .await
     {
-        Ok((rows, total)) => txs_json(rows, page, per, total),
+        Ok((rows, total)) => txs_json(&s, rows, page, per, total).await,
         Err(_) => err_empty_404(),
     }
 }
@@ -521,7 +535,7 @@ async fn block_txs(
             )
             .await
             {
-                Ok((rows, total)) => txs_json(rows, page, per, total),
+                Ok((rows, total)) => txs_json(&s, rows, page, per, total).await,
                 Err(_) => err_empty_404(),
             }
         }
@@ -571,10 +585,10 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
     };
     if sql.is_empty() {
         let (rows, total) = address_txs(&s, &aid.to_string(), page, per).await;
-        return txs_json(rows, page, per, total);
+        return txs_json(&s, rows, page, per, total).await;
     }
     let total = count_sql(&s, &cnt).await;
-    txs_json(all(&s, &sql).await, page, per, total)
+    txs_json(&s, all(&s, &sql).await, page, per, total).await
 }
 async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
     let (page, per) = match pagination(&q) {
@@ -1085,7 +1099,7 @@ async fn contract_txs(
     let hex = id.strip_prefix("0x").unwrap_or(&id);
     let rows = all_bound(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN cell_deps_out_points cdop ON cdop.tx_hash = t.tx_hash JOIN contracts c ON c.id = cdop.contract_cell_id WHERE encode(c.type_hash,'hex') = $1 OR encode(c.data_hash,'hex') = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[txt(hex)]).await;
     let total = count_bound(&s, "SELECT count(*) AS c FROM contracts c WHERE encode(c.type_hash,'hex') = $1 OR encode(c.data_hash,'hex') = $1", &[txt(hex)]).await;
-    txs_json(rows, page, per, total)
+    txs_json(&s, rows, page, per, total).await
 }
 async fn dao_contract_txs(
     State(s): State<AppState>,
@@ -1099,11 +1113,13 @@ async fn dao_contract_txs(
     let rows = all(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN dao_events de ON de.ckb_transaction_id=t.id ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per)).await;
     let _ = id;
     txs_json(
+        &s,
         rows,
         page,
         per,
         count_sql(&s, "SELECT count(*) FROM dao_events").await,
     )
+    .await
 }
 async fn dao_depositors(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let (page, per) = match pagination(&q) {
@@ -1805,7 +1821,7 @@ async fn udt_txs_show(
     let hex = id.strip_prefix("0x").unwrap_or(&id);
     let rows = all_bound(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[txt(&format!("0x{hex}"))]).await;
     let total = count_bound(&s, "SELECT count(*) AS c FROM udt_transactions ut JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1", &[txt(&format!("0x{hex}"))]).await;
-    txs_json(rows, page, per, total)
+    txs_json(&s, rows, page, per, total).await
 }
 async fn udt_verification_update(
     State(s): State<AppState>,

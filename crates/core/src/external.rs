@@ -415,6 +415,59 @@ pub fn blake160_lock_address(pubkey_compressed: &[u8], mainnet: bool) -> Option<
     bech32_encode(if mainnet { "ckb" } else { "ckt" }, &payload)
 }
 
+/// Legacy `address_to_lock_hash`: 0x lock hashes pass through; bech32 addresses are
+/// decoded (full/short formats) to their lock script, whose mol-encoded blake2b hash is returned.
+pub fn address_to_lock_hash(address: &str) -> String {
+    if address.starts_with("0x") {
+        return address.to_string();
+    }
+    let Some(payload) = bech32_decode(address) else {
+        return address.to_string();
+    };
+    let (code_hash, hash_type_byte, args): (Vec<u8>, u8, Vec<u8>) = if payload.first() == Some(&0) {
+        // full: [0x00][hash_type][code_hash 32][args]
+        if payload.len() < 34 {
+            return address.to_string();
+        }
+        (payload[2..34].to_vec(), payload[1], payload[34..].to_vec())
+    } else if payload.first() == Some(&1) {
+        // short: [0x01][code_hash_index][args]
+        if payload.len() < 2 {
+            return address.to_string();
+        }
+        let ch: [u8; 32] = match payload[1] {
+            1 => hex::decode("5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8")
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or([0u8; 32]),
+            _ => hex::decode("5c5065c12562c6f04a50131e9f5a1a282899b97a1d5a4a33a107b7a3746d0e4b")
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or([0u8; 32]),
+        };
+        (ch.to_vec(), 2u8, payload[2..].to_vec())
+    } else {
+        return address.to_string();
+    };
+    // mol encode Script(code_hash, hash_type, args: Bytes)
+    let args_field_len = 4 + args.len();
+    let total_size: u32 = (16 + 32 + 1 + args_field_len) as u32;
+    let mut mol: Vec<u8> = Vec::new();
+    mol.extend_from_slice(&total_size.to_le_bytes());
+    mol.extend_from_slice(&16u32.to_le_bytes());
+    mol.extend_from_slice(&48u32.to_le_bytes());
+    mol.extend_from_slice(&49u32.to_le_bytes());
+    mol.extend_from_slice(&code_hash);
+    mol.push(hash_type_byte);
+    mol.extend_from_slice(&(args.len() as u32).to_le_bytes());
+    mol.extend_from_slice(&args);
+    let h = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(b"ckb-default-hash")
+        .hash(&mol);
+    format!("0x{}", hex::encode(h.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
