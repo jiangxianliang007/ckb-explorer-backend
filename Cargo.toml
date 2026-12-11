@@ -29,6 +29,10 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "t
 csv = "1"
 bigdecimal = { version = "0.4", features = ["serde"] }
 hex = "0.4"
+k256 = { version = "0.14", features = ["ecdsa"] }
+blake2b_simd = "1"
+sha2 = "0.10"
+rand_core = "0.9"
 
 [package]
 name = "ckb-explorer-rust"

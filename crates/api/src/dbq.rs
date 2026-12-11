@@ -55,3 +55,33 @@ pub async fn count_sql(s: &AppState, sql: &str) -> i64 {
 pub fn row_id(m: &Map<String, Value>) -> Value {
     m.get("id").cloned().unwrap_or(Value::Null)
 }
+
+pub async fn all_bound(
+    s: &AppState,
+    sql: &str,
+    params: &[ckb_explorer_core::db::Bound],
+) -> Vec<Map<String, Value>> {
+    match &s.pool {
+        Some(p) => match db::list_bound(p, sql, params).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("sql failed: {e} :: {sql}");
+                vec![]
+            }
+        },
+        None => vec![],
+    }
+}
+pub async fn one_bound(
+    s: &AppState,
+    sql: &str,
+    params: &[ckb_explorer_core::db::Bound],
+) -> Option<Map<String, Value>> {
+    all_bound(s, sql, params).await.into_iter().next()
+}
+pub fn txt(v: &str) -> ckb_explorer_core::db::Bound {
+    ckb_explorer_core::db::Bound::Text(v.to_string())
+}
+pub fn int(v: i64) -> ckb_explorer_core::db::Bound {
+    ckb_explorer_core::db::Bound::Int(v)
+}

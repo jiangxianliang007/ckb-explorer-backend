@@ -1,3 +1,4 @@
+use ckb_explorer_core::cache::CacheStore;
 use ckb_explorer_core::{cache::Cache, config::Config, db, external::*};
 use sqlx::postgres::PgPool;
 use std::sync::Arc;
@@ -11,7 +12,8 @@ pub struct AppState {
     pub das: Arc<dyn DasClient>,
     pub btc: Arc<dyn RpcClient>,
     pub fiber: Arc<dyn RpcClient>,
-    pub ssri: Arc<dyn RpcClient>,
+    pub ssri: Arc<dyn SsriClient>,
+    pub ckb_rpc: Arc<dyn RpcClient>,
     pub mailer: Arc<dyn Mailer>,
     pub verifier: Arc<dyn SignatureVerifier>,
 }
@@ -19,8 +21,19 @@ pub struct AppState {
 struct FakeExt;
 #[async_trait::async_trait]
 impl CotaClient for FakeExt {
-    async fn get(&self, _p: &str) -> Result<serde_json::Value, String> {
+    async fn call(&self, _m: &str, _p: serde_json::Value) -> Result<serde_json::Value, String> {
         Ok(serde_json::json!({}))
+    }
+}
+#[async_trait::async_trait]
+impl SsriClient for FakeExt {
+    async fn fetch_udt_fields(
+        &self,
+        _t: &str,
+        _i: i64,
+        _s: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({"name": "", "symbol": "", "decimal": 0, "icon": ""}))
     }
 }
 #[async_trait::async_trait]
@@ -46,8 +59,9 @@ impl AppState {
             btc: Arc::new(HttpExternal::new(cfg.bitcoin_node_url.clone())),
             fiber: Arc::new(HttpExternal::new(cfg.fiber_node_url.clone())),
             ssri: Arc::new(HttpExternal::new(cfg.ssri_url.clone())),
-            mailer: Arc::new(NullMailer),
-            verifier: Arc::new(AcceptAllVerifier),
+            ckb_rpc: Arc::new(HttpExternal::new(Some(cfg.ckb_node_url.clone()))),
+            mailer: Arc::new(SmtpMailer::from_env()),
+            verifier: Arc::new(CkbSignatureVerifier),
             cfg,
             pool,
             cache,
@@ -64,9 +78,16 @@ impl AppState {
             btc: fake.clone(),
             fiber: fake.clone(),
             ssri: fake.clone(),
+            ckb_rpc: fake.clone(),
             mailer: Arc::new(NullMailer),
             verifier: Arc::new(AcceptAllVerifier),
         }
+    }
+    pub async fn cache_get(&self, key: &str) -> Option<String> {
+        self.cache.get(key).await
+    }
+    pub async fn cache_put(&self, key: &str, value: &str, ttl_secs: u64) {
+        self.cache.set(key, value, ttl_secs).await;
     }
     pub fn with_clients(
         mut self,

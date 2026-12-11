@@ -101,7 +101,15 @@ pub fn block_list_attrs(m: &Map<String, Value>) -> Value {
     })
 }
 
-pub fn tx_attrs(m: &Map<String, Value>, detail: bool, inputs: Value, outputs: Value) -> Value {
+pub fn tx_attrs(
+    m: &Map<String, Value>,
+    detail: bool,
+    inputs: Value,
+    outputs: Value,
+    witnesses: Value,
+    cell_deps: Value,
+    header_deps: Value,
+) -> Value {
     let mut a = pick(m, &["is_cellbase", "tx_status"]);
     a.insert(
         "transaction_hash".into(),
@@ -116,9 +124,9 @@ pub fn tx_attrs(m: &Map<String, Value>, detail: bool, inputs: Value, outputs: Va
         a.insert(k.into(), sfield(m, k));
     }
     if detail {
-        a.insert("witnesses".into(), Value::Array(vec![]));
-        a.insert("cell_deps".into(), Value::Array(vec![]));
-        a.insert("header_deps".into(), Value::Array(vec![]));
+        a.insert("witnesses".into(), witnesses);
+        a.insert("cell_deps".into(), cell_deps);
+        a.insert("header_deps".into(), header_deps);
         a.insert("detailed_message".into(), Value::Null);
         a.insert(
             "bytes".into(),
@@ -143,7 +151,12 @@ pub fn tx_attrs(m: &Map<String, Value>, detail: bool, inputs: Value, outputs: Va
     Value::Object(a)
 }
 
-pub fn address_attrs(m: &Map<String, Value>) -> Value {
+pub fn address_attrs(
+    m: &Map<String, Value>,
+    udt_accounts: Value,
+    is_special: bool,
+    bitcoin_address_hash: Value,
+) -> Value {
     let mut a = pick(m, &["lock_info"]);
     a.insert(
         "address_hash".into(),
@@ -156,14 +169,14 @@ pub fn address_attrs(m: &Map<String, Value>) -> Value {
     );
     a.insert("dao_deposit".into(), sfield(m, "dao_deposit"));
     a.insert("interest".into(), sfield(m, "interest"));
-    a.insert("is_special".into(), Value::String("false".into()));
+    a.insert("is_special".into(), Value::String(is_special.to_string()));
     a.insert("live_cells_count".into(), sfield(m, "live_cells_count"));
     a.insert("mined_blocks_count".into(), sfield(m, "mined_blocks_count"));
     a.insert(
         "average_deposit_time".into(),
         sfield(m, "average_deposit_time"),
     );
-    a.insert("udt_accounts".into(), Value::Array(vec![]));
+    a.insert("udt_accounts".into(), udt_accounts);
     a.insert("lock_script".into(), Value::Null);
     let interest: i128 = get_str(m, "interest").parse().unwrap_or(0);
     let unclaimed: i128 = get_str(m, "unclaimed_compensation").parse().unwrap_or(0);
@@ -172,7 +185,7 @@ pub fn address_attrs(m: &Map<String, Value>) -> Value {
         Value::String((interest + unclaimed).to_string()),
     );
     a.insert("balance_occupied".into(), sfield(m, "balance_occupied"));
-    a.insert("bitcoin_address_hash".into(), Value::Null);
+    a.insert("bitcoin_address_hash".into(), bitcoin_address_hash);
     Value::Object(a)
 }
 

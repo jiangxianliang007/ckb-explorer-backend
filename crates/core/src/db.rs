@@ -2,6 +2,25 @@ use serde_json::{Map, Value};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Column, Row, TypeInfo};
 
+/// Tables with a `deleted_at` (paranoia) column — legacy always filters these out.
+pub const SOFT_DELETE_TABLES: &[&str] = &[
+    "fiber_graph_channels",
+    "fiber_graph_nodes",
+    "fiber_udt_cfg_infos",
+];
+pub fn soft_delete_clause(table: &str, existing_where: &str) -> String {
+    if !SOFT_DELETE_TABLES.contains(&table) {
+        return existing_where.to_string();
+    }
+    if existing_where.is_empty() {
+        "deleted_at IS NULL".to_string()
+    } else if existing_where.contains("deleted_at IS NULL") {
+        existing_where.to_string()
+    } else {
+        format!("({existing_where}) AND deleted_at IS NULL")
+    }
+}
+
 pub async fn connect(url: &Option<String>) -> Option<PgPool> {
     let url = url.as_ref()?;
     match PgPoolOptions::new().max_connections(5).connect(url).await {
@@ -124,6 +143,8 @@ pub async fn page_table(
     per: i64,
     where_clause: &str,
 ) -> Result<(Vec<Map<String, Value>>, i64), sqlx::Error> {
+    let where_clause_owned = soft_delete_clause(table, where_clause);
+    let where_clause = where_clause_owned.as_str();
     let dir = if asc { "ASC" } else { "DESC" };
     let total_sql = if where_clause.is_empty() {
         format!("SELECT count(*) FROM {table}")
@@ -147,7 +168,12 @@ pub async fn one_where(
     val: &str,
 ) -> Result<Option<Map<String, Value>>, sqlx::Error> {
     // col/table are internal constants; val is bound. Try i64 bind first for numeric cols.
-    let sql = format!("SELECT * FROM {table} WHERE {col} = $1 LIMIT 1");
+    let sd = if SOFT_DELETE_TABLES.contains(&table) {
+        " AND deleted_at IS NULL"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT * FROM {table} WHERE {col} = $1{sd} LIMIT 1");
     if let Ok(n) = val.parse::<i64>() {
         if let Ok(row) = sqlx::query(&sql).bind(n).fetch_optional(pool).await {
             return Ok(row.map(|r| row_to_map(&r)));
@@ -155,4 +181,25 @@ pub async fn one_where(
     }
     let row = sqlx::query(&sql).bind(val).fetch_optional(pool).await?;
     Ok(row.map(|r| row_to_map(&r)))
+}
+
+/// Generic bound-parameter list query.
+pub enum Bound {
+    Text(String),
+    Int(i64),
+}
+pub async fn list_bound(
+    pool: &PgPool,
+    sql: &str,
+    params: &[Bound],
+) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
+    let mut q = sqlx::query(sql);
+    for p in params {
+        q = match p {
+            Bound::Text(s) => q.bind(s.clone()),
+            Bound::Int(n) => q.bind(*n),
+        };
+    }
+    let rows = q.fetch_all(pool).await?;
+    Ok(rows.iter().map(row_to_map).collect())
 }

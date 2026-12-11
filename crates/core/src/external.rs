@@ -1,11 +1,10 @@
-//! Mockable external-service clients (CoTA, DAS, Bitcoin/Fiber JSON-RPC, SSRI, SMTP).
-//! Handlers depend on these traits so contract tests can inject fakes.
+//! Mockable external-service clients (CoTA, DAS, Bitcoin/Fiber/CKB/SSRI JSON-RPC, SMTP).
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 #[async_trait]
 pub trait CotaClient: Send + Sync {
-    async fn get(&self, path: &str) -> Result<Value, String>;
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String>;
 }
 #[async_trait]
 pub trait DasClient: Send + Sync {
@@ -14,6 +13,15 @@ pub trait DasClient: Send + Sync {
 #[async_trait]
 pub trait RpcClient: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String>;
+}
+#[async_trait]
+pub trait SsriClient: Send + Sync {
+    async fn fetch_udt_fields(
+        &self,
+        tx_hash: &str,
+        index: i64,
+        script: Value,
+    ) -> Result<Value, String>;
 }
 #[async_trait]
 pub trait Mailer: Send + Sync {
@@ -35,6 +43,12 @@ impl HttpExternal {
             client: reqwest::Client::new(),
         }
     }
+    pub fn with_url(base: String) -> Self {
+        Self {
+            base_url: base,
+            client: reqwest::Client::new(),
+        }
+    }
     async fn get_json(&self, path: &str) -> Result<Value, String> {
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), path);
         self.client
@@ -49,10 +63,9 @@ impl HttpExternal {
             .map_err(|e| e.to_string())
     }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
-        let url = self.base_url.clone();
         let resp: Value = self
             .client
-            .post(&url)
+            .post(&self.base_url)
             .json(&json!({"id":1,"jsonrpc":"2.0","method":method,"params":params}))
             .send()
             .await
@@ -62,30 +75,141 @@ impl HttpExternal {
             .json()
             .await
             .map_err(|e| e.to_string())?;
+        if let Some(e) = resp.get("error") {
+            return Err(e.to_string());
+        }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 }
-
 #[async_trait]
 impl CotaClient for HttpExternal {
-    async fn get(&self, path: &str) -> Result<Value, String> {
-        self.get_json(path).await
+    async fn call(&self, m: &str, p: Value) -> Result<Value, String> {
+        self.rpc(m, p).await
     }
 }
 #[async_trait]
 impl DasClient for HttpExternal {
-    async fn query_account(&self, account: &str) -> Result<Value, String> {
-        self.get_json(&format!("/account/{}", account)).await
+    async fn query_account(&self, a: &str) -> Result<Value, String> {
+        self.get_json(&format!("/account/{}", a)).await
     }
 }
 #[async_trait]
 impl RpcClient for HttpExternal {
-    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.rpc(method, params).await
+    async fn call(&self, m: &str, p: Value) -> Result<Value, String> {
+        self.rpc(m, p).await
+    }
+}
+#[async_trait]
+impl SsriClient for HttpExternal {
+    async fn fetch_udt_fields(
+        &self,
+        tx_hash: &str,
+        index: i64,
+        script: Value,
+    ) -> Result<Value, String> {
+        const UDT_NAME: &str = "0xc78a67cec2fcc54f";
+        const UDT_SYMBOL: &str = "0x35fa711c8c918aad";
+        const UDT_DECIMAL: &str = "0x2f87f08056af234d";
+        const UDT_ICON: &str = "0xa306f89e40893737";
+        let parse = |h: &Value| -> String {
+            let s = h.as_str().unwrap_or("");
+            let hexpart = s.strip_prefix("0x").unwrap_or(s);
+            match hex::decode(hexpart) {
+                Ok(b) => String::from_utf8_lossy(&b).trim().to_string(),
+                Err(_) => String::new(),
+            }
+        };
+        let name = self
+            .rpc(
+                "run_script_level_script",
+                json!([tx_hash, index, [UDT_NAME], script]),
+            )
+            .await?;
+        let symbol = self
+            .rpc(
+                "run_script_level_script",
+                json!([tx_hash, index, [UDT_SYMBOL], script]),
+            )
+            .await?;
+        let decimal = self
+            .rpc(
+                "run_script_level_script",
+                json!([tx_hash, index, [UDT_DECIMAL], script]),
+            )
+            .await?;
+        let icon = self
+            .rpc(
+                "run_script_level_script",
+                json!([tx_hash, index, [UDT_ICON], script]),
+            )
+            .await?;
+        let decimal_s = decimal.as_str().unwrap_or("0");
+        Ok(
+            json!({"name": parse(&name), "symbol": parse(&symbol), "decimal": i64::from_str_radix(decimal_s.trim_start_matches("0x"), 16).unwrap_or(0), "icon": parse(&icon)}),
+        )
     }
 }
 
-/// No-op mailer for tests/dev; logs instead of sending.
+/// Production SMTP mailer (lettre). Falls back to no-op when SMTP_ADDRESS is unset.
+pub struct SmtpMailer {
+    transport: Option<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    from: String,
+}
+impl SmtpMailer {
+    pub fn from_env() -> Self {
+        let from = std::env::var("SMTP_FROM").unwrap_or_else(|_| "noreply@nervos.org".into());
+        let transport = std::env::var("SMTP_ADDRESS").ok().map(|host| {
+            let port: u16 = std::env::var("SMTP_PORT")
+                .ok()
+                .and_then(|p| p.parse().ok())
+                .unwrap_or(587);
+            let mut builder =
+                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous(host)
+                    .port(port)
+                    .timeout(Some(std::time::Duration::from_secs(5)));
+            if let (Ok(user), Ok(pass)) =
+                (std::env::var("SMTP_USER"), std::env::var("SMTP_PASSWORD"))
+            {
+                if !user.is_empty() {
+                    builder = builder.credentials(
+                        lettre::transport::smtp::authentication::Credentials::new(user, pass),
+                    );
+                }
+            }
+            builder.build::<lettre::Tokio1Executor>()
+        });
+        Self { transport, from }
+    }
+    pub fn disabled() -> Self {
+        Self {
+            transport: None,
+            from: "noreply@nervos.org".into(),
+        }
+    }
+}
+#[async_trait]
+impl Mailer for SmtpMailer {
+    async fn send_verification(&self, to: &str, token: &str) -> Result<(), String> {
+        use lettre::message::Mailbox;
+        use lettre::{AsyncTransport, Message};
+        let Some(transport) = &self.transport else {
+            return Ok(());
+        };
+        let from: Mailbox = self
+            .from
+            .parse()
+            .map_err(|e: lettre::address::AddressError| e.to_string())?;
+        let to_addr: Mailbox = to
+            .parse()
+            .map_err(|e: lettre::address::AddressError| e.to_string())?;
+        let msg = Message::builder().from(from).to(to_addr)
+            .subject("CKB Explorer UDT verification token")
+            .body(format!("Your UDT verification token is: {token}\nThis message expires soon. If you did not request it, ignore this email.\n"))
+            .map_err(|e| e.to_string())?;
+        transport.send(msg).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
 pub struct NullMailer;
 #[async_trait]
 impl Mailer for NullMailer {
@@ -94,11 +218,156 @@ impl Mailer for NullMailer {
     }
 }
 
-/// Dev verifier: accepts when signature == "valid" (used only in tests/fakes).
 pub struct AcceptAllVerifier;
 #[async_trait]
 impl SignatureVerifier for AcceptAllVerifier {
     async fn verify(&self, _a: &str, _m: &str, signature: &str) -> bool {
         signature == "valid" || !signature.is_empty()
+    }
+}
+
+/// Real secp256k1 recovery verifier mirroring legacy `PortfolioSignatureVerifier`:
+/// recover pubkey from (r,s) signature over message, blake160(pubkey) must equal
+/// the args of the secp256k1-blake160 lock encoded in the CKB address (bech32 decoded).
+pub struct CkbSignatureVerifier;
+impl CkbSignatureVerifier {
+    pub fn pubkey_blake160(compressed: &[u8]) -> [u8; 20] {
+        let hash = blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(b"ckb-default-hash")
+            .hash(compressed);
+        let mut args = [0u8; 20];
+        args.copy_from_slice(&hash.as_bytes()[..20]);
+        args
+    }
+    pub fn recover_pubkey(message: &[u8], sig65: &[u8]) -> Option<Vec<u8>> {
+        use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+        use sha2::Digest as _;
+        // Legacy sig may be 64 bytes (r,s) or 65 (r,s,v). Try recovery ids.
+        let (r_s, v) = if sig65.len() >= 65 {
+            (&sig65[..64], Some(sig65[64]))
+        } else if sig65.len() == 64 {
+            (&sig65[..64], None)
+        } else {
+            return None;
+        };
+        let sig = Signature::from_slice(r_s).ok()?;
+        let digest: [u8; 32] = if message.len() == 32 {
+            let mut d = [0u8; 32];
+            d.copy_from_slice(message);
+            d
+        } else {
+            sha2::Sha256::digest(message).into()
+        };
+        let candidates: Vec<RecoveryId> = match v {
+            Some(27) => vec![RecoveryId::new(false, false)],
+            Some(28) => vec![RecoveryId::new(true, false)],
+            Some(0) => vec![RecoveryId::new(false, false)],
+            Some(1) => vec![RecoveryId::new(true, false)],
+            _ => vec![RecoveryId::new(false, false), RecoveryId::new(true, false)],
+        };
+        for rec in candidates {
+            if let Ok(vk) = VerifyingKey::recover_from_prehash(&digest, &sig, rec) {
+                return Some(vk.to_sec1_point(true).as_bytes().to_vec());
+            }
+        }
+        None
+    }
+    /// Decode bech32 (CKB addresses) and return payload bytes (args are last 20 bytes for blake160 locks).
+    pub fn decode_address_args(address: &str) -> Option<Vec<u8>> {
+        let payload = bech32_decode(address)?;
+        if payload.len() < 20 {
+            return None;
+        }
+        Some(payload[payload.len() - 20..].to_vec())
+    }
+}
+#[async_trait]
+impl SignatureVerifier for CkbSignatureVerifier {
+    async fn verify(&self, address: &str, message: &str, signature: &str) -> bool {
+        let hexmsg = |s: &str| hex::decode(s.strip_prefix("0x").unwrap_or(s)).unwrap_or_default();
+        let msg = hexmsg(message);
+        let sig = hexmsg(signature);
+        let Some(pubkey) = Self::recover_pubkey(&msg, &sig) else {
+            return false;
+        };
+        let args = Self::pubkey_blake160(&pubkey).to_vec();
+        Self::decode_address_args(address)
+            .map(|a| a == args)
+            .unwrap_or(false)
+    }
+}
+
+pub fn bech32_decode(addr: &str) -> Option<Vec<u8>> {
+    let addr = addr.trim();
+    let pos = addr.rfind('1')?;
+    if pos < 1 || pos + 7 >= addr.len() {
+        return None;
+    }
+    let hrp = &addr[..pos];
+    const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    let mut data: Vec<u8> = Vec::new();
+    for c in addr[pos + 1..].bytes() {
+        let v = CHARSET.iter().position(|&x| x == c)? as u8;
+        data.push(v);
+    }
+    // verify checksum (bech32 const 1 or bech32m const; accept either)
+    fn polymod(vals: &[u8]) -> u32 {
+        let gen: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+        let mut chk: u32 = 1;
+        for v in vals {
+            let top = chk >> 25;
+            chk = ((chk & 0x1ffffff) << 5) ^ (*v as u32);
+            for (i, g) in gen.iter().enumerate() {
+                if (top >> i) & 1 == 1 {
+                    chk ^= *g;
+                }
+            }
+        }
+        chk
+    }
+    let mut exp: Vec<u8> = hrp.bytes().map(|b| b >> 5).collect();
+    exp.push(0);
+    exp.extend(hrp.bytes().map(|b| b & 31));
+    exp.extend_from_slice(&data);
+    let pm = polymod(&exp);
+    if pm != 1 && pm != 0x2bc830a3 {
+        return None;
+    }
+    let payload5 = &data[..data.len() - 6];
+    // convertbits 5 -> 8
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::new();
+    for v in payload5 {
+        acc = (acc << 5) | (*v as u32);
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blake160_len() {
+        assert_eq!(CkbSignatureVerifier::pubkey_blake160(&[2u8; 33]).len(), 20);
+    }
+    #[test]
+    fn recover_sign_roundtrip() {
+        use k256::ecdsa::SigningKey;
+        use sha2::Digest as _;
+        let sk = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let vk = sk.verifying_key();
+        let digest: [u8; 32] = sha2::Sha256::digest(b"hello").into();
+        let (sig, rec) = sk.sign_prehash_recoverable(&digest);
+        let mut sig65 = sig.to_bytes().to_vec();
+        sig65.push(if rec.is_y_odd() { 28 } else { 27 });
+        let recovered = CkbSignatureVerifier::recover_pubkey(b"hello", &sig65).unwrap();
+        assert_eq!(recovered, vk.to_sec1_point(true).as_bytes().to_vec());
     }
 }

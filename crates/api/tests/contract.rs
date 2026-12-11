@@ -173,7 +173,7 @@ async fn v1_csv_headers() {
     assert!(cd.contains("blocks.csv"), "{cd}");
     let ct = r.headers().get("content-type").unwrap().to_str().unwrap();
     assert!(ct.contains("text/csv"), "{ct}");
-    assert!(body_text(r).await.starts_with("number,block_hash"));
+    assert!(body_text(r).await.starts_with("Blockno,Transactions"));
 }
 #[tokio::test]
 async fn v2_portfolio_jwt_flow_no_db() {

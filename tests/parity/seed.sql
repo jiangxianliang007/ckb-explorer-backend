@@ -9,18 +9,19 @@ TRUNCATE account_books, address_udt_transactions, udt_transactions, cell_data, c
   epoch_statistics, statistic_infos, table_record_counts, mining_infos,
   fiber_peers, fiber_graph_nodes, fiber_channels, fiber_graph_channels, fiber_statistics,
   bitcoin_addresses, bitcoin_transactions, bitcoin_statistics, rgbpp_assets_statistics,
-  udt_hourly_statistics, omiga_inscription_infos CASCADE;
+  udt_hourly_statistics, omiga_inscription_infos,
+  bitcoin_address_mappings, bitcoin_annotations, bitcoin_vouts, fiber_transactions, ssri_contracts CASCADE;
 
 INSERT INTO lock_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at)
-VALUES (1, decode('aabb','hex'), decode('0101010101010101010101010101010101010101010101010101010101010101','hex'), 'type', decode('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','hex'), now(), now());
+VALUES (1, decode('aabb','hex'), decode('0101010101010101010101010101010101010101010101010101010101010101','hex'), 'type', '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', now(), now());
 INSERT INTO type_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at)
-VALUES (1, decode('ccdd','hex'), decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', decode('1111111111111111111111111111111111111111111111111111111111111111','hex'), now(), now());
+VALUES (1, decode('ccdd','hex'), decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', '0x1111111111111111111111111111111111111111111111111111111111111111', now(), now());
 
 INSERT INTO addresses (id, balance, address_hash, ckb_transactions_count, lock_hash, dao_deposit, interest, live_cells_count, mined_blocks_count, average_deposit_time, unclaimed_compensation, lock_script_id, balance_occupied, created_at, updated_at)
 VALUES (1, 10000000000, 'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h', 1, decode('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','hex'), 500000000, 1000, 1, 1, 100, 100, 1, 6100000000, now(), now());
 
 INSERT INTO blocks (id, block_hash, number, parent_hash, timestamp, transactions_root, uncles_count, version, proposals_count, cell_consumed, miner_hash, reward, total_transaction_fee, ckb_transactions_count, total_cell_capacity, epoch, reward_status, received_tx_fee_status, received_tx_fee, nonce, start_number, length, live_cell_changes, block_size, cycles, difficulty, created_at, updated_at)
-VALUES (1, decode('abababababababababababababababababababababababababababababababab','hex'), 1, decode('0000000000000000000000000000000000000000000000000000000000000000','hex'), 1700000000000, decode('2222222222222222222222222222222222222222222222222222222222222222','hex'), 0, 0, 0, 1000, decode('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','hex'), 100000000, 1000, 1, 20000000000, 0, 0, 0, 1000, 0, 0, 100, 0, 800, 1000, 1000, now(), now());
+VALUES (1, decode('abababababababababababababababababababababababababababababababab','hex'), 1, decode('0000000000000000000000000000000000000000000000000000000000000000','hex'), 1700000000000, decode('2222222222222222222222222222222222222222222222222222222222222222','hex'), 0, 0, 0, 1000, '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 100000000, 1000, 1, 20000000000, 0, 0, 0, 1000, 0, 0, 100, 0, 800, 1000, 1000, now(), now());
 
 INSERT INTO ckb_transactions (id, tx_hash, block_id, block_number, block_timestamp, tx_status, version, is_cellbase, transaction_fee, live_cell_changes, capacity_involved, bytes, cycles, tx_index)
 VALUES (1, decode('cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd','hex'), 1, 1, 1700000000000, 2, 0, false, 1000, 0, 10000000000, 200, 500, 0),
@@ -84,4 +85,13 @@ INSERT INTO bitcoin_addresses (id, address_hash, created_at, updated_at) VALUES 
 INSERT INTO bitcoin_transactions (id, txid, tx_hash, created_at, updated_at) VALUES (1, 'seedtxid000000000000000000000000000000000000000000000000000001', decode('6666666666666666666666666666666666666666666666666666666666666666','hex'), now(), now());
 INSERT INTO bitcoin_statistics (id, "timestamp", transactions_count, addresses_count) VALUES (1, 1700000000, 1, 1);
 INSERT INTO rgbpp_assets_statistics (id, indicator, value, network, created_at, updated_at) VALUES (1, 2, 1, 0, now(), now());
+
+INSERT INTO bitcoin_address_mappings (id, bitcoin_address_id, ckb_address_id, created_at, updated_at) VALUES (1, 1, 1, now(), now());
+INSERT INTO bitcoin_annotations (id, ckb_transaction_id, leap_direction, transfer_step, tags, created_at, updated_at) VALUES (1, 1, 0, 0, ARRAY['rgb'], now(), now());
+INSERT INTO bitcoin_vouts (id, bitcoin_transaction_id, bitcoin_address_id, data, "index", op_return, ckb_transaction_id, cell_output_id, address_id, status, created_at, updated_at)
+VALUES (1, 1, 1, decode('aabbcc','hex'), 0, true, 1, 1, 1, 0, now(), now());
+INSERT INTO fiber_transactions (id, fiber_peer_id, fiber_channel_id, ckb_transaction_id, created_at, updated_at) VALUES (1, 1, 1, 1, now(), now());
+INSERT INTO ssri_contracts (id, contract_id, methods, is_udt, code_hash, hash_type, created_at, updated_at)
+VALUES (1, 1, ARRAY['udt_name'], true, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', now(), now());
+UPDATE fiber_graph_channels SET channel_outpoint = 'outpoint-seed-1', node1 = 'node-seed-1', node2 = 'node-seed-2', chain_hash = '0x00', capacity = 100, created_timestamp = 1700000000 WHERE id = 1;
 COMMIT;
