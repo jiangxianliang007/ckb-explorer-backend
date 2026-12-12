@@ -20,8 +20,6 @@ pub struct Config {
     pub secp_multisig_cell_type_hash: Option<String>,
     pub btc_time_code_hash: Vec<String>,
     pub rgbpp_code_hash: Vec<String>,
-    /// Shadow deployment: DB-writing endpoints only log and return 204 (no execution).
-    pub shadow_log_writes: bool,
 }
 
 fn unquote(v: &str) -> String {
@@ -134,9 +132,6 @@ impl Default for Config {
             secp_multisig_cell_type_hash: None,
             btc_time_code_hash: Vec::new(),
             rgbpp_code_hash: Vec::new(),
-            shadow_log_writes: std::env::var("SHADOW_LOG_WRITES")
-                .map(|v| v == "1")
-                .unwrap_or(false),
         };
         load_settings_files(&mut cfg);
         cfg
@@ -165,7 +160,6 @@ mod tests {
             secp_multisig_cell_type_hash: None,
             btc_time_code_hash: Vec::new(),
             rgbpp_code_hash: Vec::new(),
-            shadow_log_writes: false,
         }
     }
     #[test]
