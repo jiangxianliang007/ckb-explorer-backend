@@ -32,24 +32,38 @@ pub trait SignatureVerifier: Send + Sync {
     async fn verify(&self, address: &str, message: &str, signature: &str) -> bool;
 }
 
+pub fn log_only_from_env() -> bool {
+    std::env::var("LOG_ONLY_EXTERNAL_RPC")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
 pub struct HttpExternal {
     pub base_url: String,
     pub client: reqwest::Client,
+    /// Log-only mode (LOG_ONLY_EXTERNAL_RPC=1): record the would-be RPC and return empty defaults.
+    pub log_only: bool,
 }
 impl HttpExternal {
     pub fn new(base: Option<String>) -> Self {
         Self {
             base_url: base.unwrap_or_default(),
             client: reqwest::Client::new(),
+            log_only: log_only_from_env(),
         }
     }
     pub fn with_url(base: String) -> Self {
         Self {
             base_url: base,
             client: reqwest::Client::new(),
+            log_only: log_only_from_env(),
         }
     }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        if self.log_only {
+            tracing::info!(target: "rpc_log_only", url = %self.base_url, method, params = %params, "external RPC suppressed (log-only mode)");
+            return Ok(json!({}));
+        }
         let resp: Value = self
             .client
             .post(&self.base_url)
@@ -77,6 +91,10 @@ impl CotaClient for HttpExternal {
 #[async_trait]
 impl DasClient for HttpExternal {
     async fn query_account(&self, a: &str) -> Result<Value, String> {
+        if self.log_only {
+            tracing::info!(target: "rpc_log_only", url = %self.base_url, method = "das_reverse_record", account = a, "external DAS request suppressed (log-only mode)");
+            return Ok(json!(""));
+        }
         // Mirror DasIndexerService#reverse_record: algo byte 0x05 in script args,
         // manager lock = last 20 bytes of args; POST /reverse/record.
         let Some(args) = script_args_from_address(a) else {
@@ -572,5 +590,18 @@ mod tests {
         };
         let other_addr = blake160_lock_address(&other_pk, false).unwrap();
         assert!(!rt.block_on(verifier.verify(&other_addr, &msg_hex, &sig_hex)));
+    }
+    #[test]
+    fn log_only_rpc_suppresses_network() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ext = HttpExternal {
+            base_url: "http://127.0.0.1:1".into(),
+            client: reqwest::Client::new(),
+            log_only: true,
+        };
+        let r = rt.block_on(ext.rpc("local_node_info", json!([]))).unwrap();
+        assert_eq!(r, json!({}));
+        let d = rt.block_on(ext.query_account("ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h")).unwrap();
+        assert_eq!(d, json!(""));
     }
 }

@@ -49,6 +49,44 @@ fn static_text(body: &'static str, ct: &str) -> Response {
     resp
 }
 
+/// Shadow deployment log-only mode (SHADOW_LOG_WRITES=1): DB-writing endpoints are
+/// recorded and short-circuited with 204 instead of executing, so mirrored write
+/// traffic can be analysed for real usage without side effects on the shared DB.
+fn is_db_write_route(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let path = path.trim_end_matches('/');
+    match *method {
+        Method::POST => matches!(
+            path,
+            "/api/v2/portfolio/sessions" | "/api/v2/portfolio/addresses" | "/api/v2/fiber/peers"
+        ),
+        Method::PUT | Method::PATCH => {
+            path == "/api/v2/portfolio/user"
+                || path.starts_with("/api/v1/udts/")
+                || path.starts_with("/api/v1/udt_verifications/")
+        }
+        _ => false,
+    }
+}
+
+async fn shadow_write_log_only(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if state.cfg.shadow_log_writes && is_db_write_route(req.method(), req.uri().path()) {
+        tracing::warn!(
+            target: "shadow_write",
+            method = %req.method(),
+            path = %req.uri().path(),
+            content_length = ?req.headers().get(axum::http::header::CONTENT_LENGTH),
+            "DB-writing request suppressed (shadow log-only mode)"
+        );
+        return (axum::http::StatusCode::NO_CONTENT, "").into_response();
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin([
@@ -67,6 +105,7 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v2", v2::v2_router())
         .fallback(routing_error)
         .layer(cors)
+        .layer(middleware::from_fn_with_state(state.clone(), shadow_write_log_only))
         .with_state(state)
 }
 

@@ -27,6 +27,21 @@ DATABASE_URL=postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp car
 
 Redis is optional: when `REDIS_URL` is unset/unreachable the API falls back to an in-memory cache.
 
+### Shadow / log-only deployment modes
+
+For production shadow traffic analysis (responses discarded by Nginx `mirror`):
+
+- `SHADOW_LOG_WRITES=1` — DB-writing endpoints (`POST /portfolio/sessions|addresses`,
+  `PUT/PATCH /portfolio/user`, `POST /fiber/peers`, `PUT/PATCH /udts/*` and
+  `/udt_verifications/*`) only log one `shadow_write` line (method + path, no body)
+  and return `204` without executing. Route mirrored write traffic **directly to Rust**
+  (internal mirror location), never through `diff-sidecar` (which would replay the
+  write to Rails a second time).
+- `LOG_ONLY_EXTERNAL_RPC=1` — outbound DAS/COTA/Bitcoin/Fiber/CKB RPCs are not sent;
+  each would-be call is logged (`rpc_log_only` target) and empty defaults returned.
+  This lets a deployment run without reachable external RPC endpoints while still
+  recording which integrations real traffic actually exercises.
+
 ## Test
 
 ```bash
