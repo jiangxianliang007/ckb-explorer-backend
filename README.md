@@ -15,6 +15,7 @@ scripts/setup-test-db.sh       # throwaway PG cluster + structure.sql + seed.sql
 docs/
   2026-12-11-rust-rewrite-plan.md
   route-inventory.md
+  deployment.md
 ```
 
 ## Run
@@ -51,4 +52,4 @@ Fiber peers, UDT/UDT-verification updates): those are only logged as
 shows which write endpoints real traffic actually uses), so mirrored write traffic
 cannot cause duplicate side effects.
 
-See `docs/2026-12-11-rust-rewrite-plan.md` for the Nginx `mirror` configuration.
+See `docs/deployment.md` for the full deployment guide (build, configuration, systemd, Nginx shadow mirroring, rollout/rollback), and `docs/2026-12-11-rust-rewrite-plan.md` for the Nginx `mirror` configuration.

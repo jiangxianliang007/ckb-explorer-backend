@@ -1,0 +1,239 @@
+# Deployment Guide
+
+This guide covers deploying the Rust API (`ckb-explorer-rust api`) next to the
+existing Rails service for shadow comparison, and later cutover. No database
+migration is required: the Rust service reads/writes the **same PostgreSQL
+schema** (`db/structure.sql` of the Rails repo) and the same Redis instance.
+
+## Architecture during shadow deployment
+
+```text
+client ──▶ Nginx ──primary──▶ Rails (serves the user)
+              │
+              └── mirror (sampled, async) ──▶ diff-sidecar
+                                                ├─▶ replays to Rails +
+                                                │   Rust and compares
+                                                └─▶ write requests:
+                                                    log only, never replayed
+```
+
+User traffic is always served by Rails during the shadow phase. Write
+requests mirrored to the sidecar are only recorded (as `write_only` lines in
+`diff.jsonl`); they are never replayed to either backend, so mirroring them
+cannot cause duplicate side effects (DB writes, verification emails).
+
+## 1. Build
+
+```bash
+cargo build --release                                   # API binary: target/release/ckb-explorer-rust
+cargo build --release -p parity --bin diff-sidecar      # shadow comparison sidecar
+```
+
+There is no Dockerfile in this repo yet; deploy the release binary under a
+process manager (example: systemd, below). If you containerize it yourself,
+keep the same layout: binary + `config/` directory in the working directory.
+
+## 2. Server layout
+
+```
+/opt/ckb-explorer-rust/
+├── ckb-explorer-rust            # release binary
+├── .env                         # secrets, chmod 600, never commit
+└── config/
+    └── settings.mainnet.yml     # copied from the Rails repo (required!)
+```
+
+The settings file is **required**. The binary loads legacy settings from
+relative paths (`config/settings.yml`, `config/settings/<RAILS_ENV>.yml`,
+`config/settings.<CKB_NET_MODE>.yml`, falling back to `../ckb-explorer/...`).
+On a standalone server there is no sibling Rails checkout by default, so copy
+`config/settings.mainnet.yml` (and `config/settings/` files if you use them)
+from the Rails repo into the working directory. Missing files do not crash
+the process, but settings-derived behaviour (special addresses, lock-script
+tags) will silently fall back to empty values.
+
+Do **not** run `tests/parity/seed.sql` or `scripts/setup-test-db.sh` in
+production — those are for local test databases only.
+
+## 3. Environment variables
+
+```bash
+# Database (same PostgreSQL as Rails; use a read-only user during shadow phase)
+DATABASE_URL=postgres://user:pass@db-host:5432/ckb_explorer
+
+# Optional. Leave unset during shadow deployment to use the in-memory cache
+# fallback and avoid touching the production Redis keyspace.
+# REDIS_URL=redis://redis-host:6379/1
+
+PORT=3001                        # internal only; Nginx proxies to it
+SECRET_KEY_BASE=<same value as production Rails>   # Portfolio JWT compatibility
+AUTH_ACCESS_EXPIRE=<same value as production Rails>
+CKB_NET_MODE=mainnet
+RAILS_ENV=production
+
+# External services used by read/write endpoints
+CKB_NODE_URL=http://localhost:8114
+# CKB_WS_URL=http://localhost:28114        # poolsyncer (Phase 3), not needed for the API
+DAS_INDEXER_URL=https://indexer-basic.da.systems/v1/
+COTA_AGGREGATOR_URL=<production value>
+BITCOIN_NODE_URL=<production value>
+FIBER_NODE_URL=<production value>
+SSRI_URL=<production value>
+
+# Only needed to actually deliver UDT verification emails
+# SMTP_ADDRESS=...  SMTP_PORT=587  SMTP_USER=...  SMTP_PASSWORD=...  SMTP_FROM=noreply@nervos.org
+```
+
+Notes:
+
+- If the PostgreSQL connection fails at startup, the process logs a warning
+  and continues **without a database** (endpoints return empty/404). Check the
+  journal right after startup if responses look empty.
+- `SECRET_KEY_BASE` must match Rails exactly, otherwise Portfolio JWTs issued
+  by one service will not validate on the other.
+
+## 4. Run with systemd
+
+```ini
+# /etc/systemd/system/ckb-explorer-rust.service
+[Unit]
+Description=CKB Explorer Rust API
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/ckb-explorer-rust
+EnvironmentFile=/opt/ckb-explorer-rust/.env
+Environment=RUST_LOG=info
+ExecStart=/opt/ckb-explorer-rust/ckb-explorer-rust api
+Restart=always
+RestartSec=3
+User=ckb-explorer
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now ckb-explorer-rust
+sudo journalctl -u ckb-explorer-rust -f
+```
+
+## 5. Run the diff sidecar
+
+```bash
+mkdir -p /opt/diff-sidecar && cd /opt/diff-sidecar   # diff.jsonl is written to the CWD
+/opt/ckb-explorer-rust/diff-sidecar \
+  --rails http://127.0.0.1:3000 \
+  --rust  http://127.0.0.1:3001 \
+  --port 4000
+```
+
+- Mirrored read requests are replayed concurrently to Rails and Rust;
+  mismatches (status, key headers, strict JSON types/values, CSV bytes) are
+  appended to `diff.jsonl` in the sidecar working directory. Identical
+  responses produce no line.
+- Mirrored **write** requests are never replayed; a single
+  `{"method": "...", "path": "...", "write_only": true}` line is appended
+  instead. Analyse real write-endpoint usage with:
+
+  ```bash
+  jq -r 'select(.write_only) | "\(.method) \(.path)"' diff.jsonl | sort | uniq -c | sort -nr
+  jq -r 'select(.diffs) | .path' diff.jsonl | sort | uniq -c | sort -nr   # top differing routes
+  tail -f diff.jsonl
+  ```
+
+- Rotate `diff.jsonl` (logrotate or periodic truncation) and alert on growth.
+
+## 6. Nginx shadow configuration (excerpt)
+
+```nginx
+http {
+    upstream rails_backend { server 127.0.0.1:3000; }
+    upstream rust_backend  { server 127.0.0.1:3001; }
+    upstream diff_sidecar  { server 127.0.0.1:4000; }
+
+    # Start at 1%, ramp to 5% -> 100% per route batch once clean.
+    split_clients "${request_id}" $mirror_enabled {
+        1%      1;
+        *       0;
+    }
+
+    server {
+        listen 80;
+
+        location /api/ {
+            mirror /_mirror;
+            mirror_request_body on;   # needed so POST bodies reach the sidecar
+            proxy_pass http://rails_backend;
+            proxy_set_header Host $host;
+        }
+
+        location = /_mirror {
+            internal;
+            if ($mirror_enabled = 0) { return 204; }
+
+            proxy_pass http://diff_sidecar$request_uri;
+            proxy_pass_request_headers on;
+            proxy_set_header Host $host;
+            proxy_connect_timeout 500ms;
+            proxy_read_timeout 5s;
+        }
+
+        location / {
+            proxy_pass http://rails_backend;
+            proxy_set_header Host $host;
+        }
+    }
+}
+```
+
+No write-path exclusions are needed in Nginx: the sidecar itself decides
+(replay for reads, log-only for writes).
+
+## 7. Verification checklist
+
+```bash
+curl http://127.0.0.1:3001/
+# {"message":"Please read more API info at https://github.com/nervosnetwork/ckb-explorer/"}
+
+curl -H 'Content-Type: application/vnd.api+json' \
+     -H 'Accept: application/vnd.api+json' \
+     'http://127.0.0.1:3001/api/v1/blocks?page=1&page_size=10'
+
+curl -H 'Content-Type: application/vnd.api+json' \
+     -H 'Accept: application/vnd.api+json' \
+     'http://127.0.0.1:3001/api/v1/blocks/download_csv' | head -3
+```
+
+Then confirm `diff.jsonl` shows no sustained real differences for 24h per
+route batch before cutting that batch over by changing its `proxy_pass` to
+`rust_backend` (rollback: revert the line and `nginx -s reload`).
+
+Off-line spot checks against a running Rails instance are also available:
+
+```bash
+cargo run -p parity --bin parity-diff -- \
+  --rails http://127.0.0.1:3000 --rust http://127.0.0.1:3001 \
+  --cases tests/parity/cases.txt
+```
+
+## 8. Updates and rollback
+
+- Update: rebuild (`cargo build --release`), replace the binary,
+  `sudo systemctl restart ckb-explorer-rust`.
+- Rollback (shadow): remove/raise the mirror sample to 0%
+  (`$mirror_enabled`), stop the Rust service and sidecar. No data rollback is
+  needed because shadow traffic never writes through Rust.
+- Rollback (after cutover of a route batch): point that location back to
+  `rails_backend` and reload Nginx.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+|---|---|
+| `415`/`406` errors from Rust | Client did not send `Content-Type`/`Accept: application/vnd.api+json` (required for all V1 endpoints except `market_data` and `external/stats`) |
+| Empty lists / unexpected 404s everywhere | PostgreSQL unreachable at startup (process continues without DB — check journal for `postgres connect failed`) |
+| `is_special` always false, missing lock-script tags | `config/settings.*.yml` not found from the working directory |
+| Portfolio login works on Rails but not Rust (or vice versa) | `SECRET_KEY_BASE` differs between the two services |
+| Sidecar process exits immediately with a routing panic | Old binary built before the wildcard-route fix — rebuild from current `master` |
