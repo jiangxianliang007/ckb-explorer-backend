@@ -46,9 +46,13 @@ GHCR on pushes to `master` and version tags. Image names in this repository:
 
 Use a `sha-<commit>` tag or a digest for deployments; `latest` follows `master`.
 Package visibility is controlled in GHCR. The API image uses `/app` as its
-working directory; mount the required Rails settings at `/app/config` (for
-example, through a Kubernetes ConfigMap) and inject secrets as environment
-variables. The API listens on port 3001 by default in the image. The sidecar
+working directory and includes `config/settings.mainnet.yml` and
+`config/settings.testnet.yml`. Set `CKB_NET_MODE` to `mainnet` or `testnet`;
+no settings volume is required for the bundled configuration. Inject deployment
+configuration and secrets as environment variables. If custom settings are
+needed to match the deployed Rails version, mount the corresponding file at
+`/app/config/settings.<CKB_NET_MODE>.yml`. The API listens on port 3001 by
+default in the image. The sidecar
 image binds to `0.0.0.0:4000` by default; both images run as a non-root user.
 For binary deployments, the systemd example below still applies.
 
@@ -59,17 +63,21 @@ For binary deployments, the systemd example below still applies.
 ├── ckb-explorer-rust            # release binary
 ├── .env                         # secrets, chmod 600, never commit
 └── config/
-    └── settings.mainnet.yml     # copied from the Rails repo (required!)
+    └── settings.mainnet.yml     # or settings.testnet.yml, from this repo
 ```
 
 The settings file is **required**. The binary loads legacy settings from
 relative paths (`config/settings.yml`, `config/settings/<RAILS_ENV>.yml`,
 `config/settings.<CKB_NET_MODE>.yml`, falling back to `../ckb-explorer/...`).
-On a standalone server there is no sibling Rails checkout by default, so copy
-`config/settings.mainnet.yml` (and `config/settings/` files if you use them)
-from the Rails repo into the working directory. Missing files do not crash
-the process, but settings-derived behaviour (special addresses, lock-script
-tags) will silently fall back to empty values.
+For standalone binary deployments, copy the appropriate bundled network file
+from this repository into the working directory (and any additional settings
+files required by the deployed Rails instance). Missing files do not crash the
+process, but settings-derived behaviour (special addresses, lock-script tags)
+will silently fall back to empty values.
+
+The bundled network files are copied from the [Rails Explorer reference
+commit](https://github.com/nervosnetwork/ckb-explorer/tree/11b81330ef97a6f72c784a70dc8ce156ad565b9d/config).
+Keep them in sync with the Rails configuration used for parity testing.
 
 Do **not** run `tests/parity/seed.sql` or `scripts/setup-test-db.sh` in
 production — those are for local test databases only.
