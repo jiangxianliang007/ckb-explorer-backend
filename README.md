@@ -48,8 +48,12 @@ cargo run -p parity --bin diff-sidecar -- --rails http://127.0.0.1:3000 --rust h
 
 The sidecar never replays DB-writing requests (portfolio sessions/addresses/user,
 Fiber peers, UDT/UDT-verification updates): those are only logged as
-`{"write_only":true,...}` lines in `diff.jsonl` (e.g. `jq -r 'select(.write_only) | "\(.method) \(.path)"' diff.jsonl | sort | uniq -c`
+`{"write_only":true,...}` JSON lines on stdout (e.g. pipe collected logs to `jq -r 'select(.write_only) | "\(.method) \(.path)"' | sort | uniq -c`
 shows which write endpoints real traffic actually uses), so mirrored write traffic
 cannot cause duplicate side effects.
+
+The sidecar binds to `127.0.0.1` by default; use `--bind 0.0.0.0` for a
+standalone Kubernetes Pod. Container images are built from the `api` and
+`diff-sidecar` targets of `Dockerfile` and published to GHCR by GitHub Actions.
 
 See `docs/deployment.md` for the full deployment guide (build, configuration, systemd, Nginx shadow mirroring, rollout/rollback), and `docs/2026-12-11-rust-rewrite-plan.md` for the Nginx `mirror` configuration.

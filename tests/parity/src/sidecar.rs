@@ -1,7 +1,7 @@
 //! Nginx shadow diff sidecar: receives mirrored request, forwards to Rails & Rust
-//! concurrently, logs mismatches to diff.jsonl, always answers 204 immediately-ish.
-//! DB-writing requests are never replayed: they are only logged (write_only lines
-//! in diff.jsonl) so shadow deployment needs no write-path exclusions in Nginx.
+//! concurrently, emits JSON lines to stdout, and acknowledges mirrored requests.
+//! DB-writing requests are never replayed: they are only logged (write_only lines)
+//! so shadow deployment needs no write-path exclusions in Nginx.
 use axum::{
     body::Bytes,
     extract::State,
@@ -76,18 +76,6 @@ fn is_write_route(method: &str, path: &str) -> bool {
     }
 }
 
-async fn append_diff_line(line: &str) {
-    if let Ok(mut f) = tokio::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open("diff.jsonl")
-        .await
-    {
-        use tokio::io::AsyncWriteExt;
-        let _ = f.write_all(format!("{line}\n").as_bytes()).await;
-    }
-}
-
 async fn handle(
     State(side): State<Arc<Side>>,
     method: axum::http::Method,
@@ -99,14 +87,9 @@ async fn handle(
     let req_path = full_uri.path().to_string();
     let _ = &path;
     if is_write_route(method.as_str(), &req_path) {
-        let line =
+        println!(
+            "{}",
             serde_json::json!({"path": req_path, "method": method.as_str(), "write_only": true})
-                .to_string();
-        append_diff_line(&line).await;
-        eprintln!(
-            "WRITE-ONLY {} {} (skipped replay)",
-            method.as_str(),
-            req_path
         );
         return StatusCode::NO_CONTENT;
     }
@@ -131,25 +114,7 @@ async fn handle(
         if let (Some(a), Some(b)) = (a, b) {
             let diffs = compare(&a, &b);
             if !diffs.is_empty() {
-                let line = serde_json::json!({"path": uri, "diffs": diffs}).to_string();
-                if let Ok(mut f) = tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open("diff.jsonl")
-                    .await
-                {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = f
-                        .write_all(
-                            format!(
-                                "{line}
-"
-                            )
-                            .as_bytes(),
-                        )
-                        .await;
-                }
-                eprintln!("DIFF {uri}: {diffs:?}");
+                println!("{}", serde_json::json!({"path": uri, "diffs": diffs}));
             }
         }
     });
@@ -174,7 +139,8 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/{*path}", any(handle))
         .with_state(side);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let bind = get("--bind", "127.0.0.1");
+    let listener = tokio::net::TcpListener::bind((bind.as_str(), port)).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
