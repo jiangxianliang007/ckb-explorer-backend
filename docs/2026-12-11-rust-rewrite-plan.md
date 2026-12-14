@@ -173,7 +173,7 @@ Client ─▶ Nginx (path filter + split_clients sampling)
             └─ mirror ───▶ Diff Sidecar (async)
                               ├─▶ Rails
                               └─▶ Rust
-                                    └─ compare status/headers/JSON (retry once on drift) ─▶ diff.jsonl
+                                    └─ compare status/headers/JSON (retry once on drift) ─▶ JSON logs (stdout)
 ```
 
 ### Example Nginx Config

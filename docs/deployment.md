@@ -18,8 +18,8 @@ client ──▶ Nginx ──primary──▶ Rails (serves the user)
 ```
 
 User traffic is always served by Rails during the shadow phase. Write
-requests mirrored to the sidecar are only recorded (as `write_only` lines in
-`diff.jsonl`); they are never replayed to either backend, so mirroring them
+requests mirrored to the sidecar are only recorded (as `write_only` JSON lines
+on stdout); they are never replayed to either backend, so mirroring them
 cannot cause duplicate side effects (DB writes, verification emails).
 
 ## 1. Build
@@ -29,9 +29,28 @@ cargo build --release                                   # API binary: target/rel
 cargo build --release -p parity --bin diff-sidecar      # shadow comparison sidecar
 ```
 
-There is no Dockerfile in this repo yet; deploy the release binary under a
-process manager (example: systemd, below). If you containerize it yourself,
-keep the same layout: binary + `config/` directory in the working directory.
+For containers, the multi-stage `Dockerfile` provides two independent runtime
+images:
+
+```bash
+docker build --target api -t ckb-explorer-rust:local .
+docker build --target diff-sidecar -t ckb-explorer-diff-sidecar:local .
+```
+
+The GitHub Actions workflow builds both images for `linux/amd64` and
+`linux/arm64`, validates pull requests without publishing, and publishes to
+GHCR on pushes to `master` and version tags. Image names in this repository:
+
+- `ghcr.io/quake/ckb-explorer-rust`
+- `ghcr.io/quake/ckb-explorer-rust-diff-sidecar`
+
+Use a `sha-<commit>` tag or a digest for deployments; `latest` follows `master`.
+Package visibility is controlled in GHCR. The API image uses `/app` as its
+working directory; mount the required Rails settings at `/app/config` (for
+example, through a Kubernetes ConfigMap) and inject secrets as environment
+variables. The API listens on port 3001 by default in the image. The sidecar
+image binds to `0.0.0.0:4000` by default; both images run as a non-root user.
+For binary deployments, the systemd example below still applies.
 
 ## 2. Server layout
 
@@ -122,7 +141,6 @@ sudo journalctl -u ckb-explorer-rust -f
 ## 5. Run the diff sidecar
 
 ```bash
-mkdir -p /opt/diff-sidecar && cd /opt/diff-sidecar   # diff.jsonl is written to the CWD
 /opt/ckb-explorer-rust/diff-sidecar \
   --rails http://127.0.0.1:3000 \
   --rust  http://127.0.0.1:3001 \
@@ -131,19 +149,36 @@ mkdir -p /opt/diff-sidecar && cd /opt/diff-sidecar   # diff.jsonl is written to 
 
 - Mirrored read requests are replayed concurrently to Rails and Rust;
   mismatches (status, key headers, strict JSON types/values, CSV bytes) are
-  appended to `diff.jsonl` in the sidecar working directory. Identical
-  responses produce no line.
+  emitted as JSON lines on stdout. Identical responses produce no line.
 - Mirrored **write** requests are never replayed; a single
-  `{"method": "...", "path": "...", "write_only": true}` line is appended
-  instead. Analyse real write-endpoint usage with:
+  `{"method": "...", "path": "...", "write_only": true}` JSON line is emitted
+  instead. For Kubernetes, deploy the sidecar independently with a ClusterIP
+  Service on port 4000. The bare binary accepts `--bind 0.0.0.0`; the container
+  entrypoint already supplies it. Set `--rails` and `--rust` to the respective
+  internal Service URLs (not localhost for separate Pods).
 
-  ```bash
-  jq -r 'select(.write_only) | "\(.method) \(.path)"' diff.jsonl | sort | uniq -c | sort -nr
-  jq -r 'select(.diffs) | .path' diff.jsonl | sort | uniq -c | sort -nr   # top differing routes
-  tail -f diff.jsonl
+  Example container arguments for separate Kubernetes Services:
+
+  ```yaml
+  args:
+    - --rails
+    - http://ckb-explorer-api:3000
+    - --rust
+    - http://ckb-explorer-rust-api:3001
+    - --port
+    - "4000"
   ```
 
-- Rotate `diff.jsonl` (logrotate or periodic truncation) and alert on growth.
+- Collect stdout with the existing Kubernetes logging pipeline (e.g. Vector).
+  No persistent volume is required for the sidecar. Restrict access to the
+  internal Service and to the logs, which can include request paths and
+  response differences. Example log queries (replace the Deployment name):
+
+  ```bash
+  kubectl logs deploy/ckb-explorer-diff-sidecar | jq -r 'select(.write_only) | "\(.method) \(.path)"' | sort | uniq -c | sort -nr
+  kubectl logs deploy/ckb-explorer-diff-sidecar | jq -r 'select(.diffs) | .path' | sort | uniq -c | sort -nr
+  kubectl logs -f deploy/ckb-explorer-diff-sidecar
+  ```
 
 ## 6. Nginx shadow configuration (excerpt)
 
@@ -206,8 +241,8 @@ curl -H 'Content-Type: application/vnd.api+json' \
      'http://127.0.0.1:3001/api/v1/blocks/download_csv' | head -3
 ```
 
-Then confirm `diff.jsonl` shows no sustained real differences for 24h per
-route batch before cutting that batch over by changing its `proxy_pass` to
+Then inspect the collected sidecar logs for sustained real differences over 24h per
+route batch (absence of differences alone does not prove successful replay) before cutting that batch over by changing its `proxy_pass` to
 `rust_backend` (rollback: revert the line and `nginx -s reload`).
 
 Off-line spot checks against a running Rails instance are also available:
