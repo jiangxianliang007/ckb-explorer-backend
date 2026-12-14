@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM rust:1-bookworm AS builder
+FROM rust:1.100.1-trixie AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -8,7 +8,7 @@ COPY tests/parity ./tests/parity
 RUN cargo build --locked --release -p ckb-explorer-rust -p parity \
     --bin ckb-explorer-rust --bin diff-sidecar
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
