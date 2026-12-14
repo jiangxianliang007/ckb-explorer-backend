@@ -8,6 +8,7 @@ A Rust rewrite of [ckb-explorer](https://github.com/nervosnetwork/ckb-explorer) 
 ```text
 Cargo.toml                     # workspace (root binary: ckb-explorer-rust)
 src/main.rs                    # CLI: `api` subcommand
+config/                        # Bundled mainnet/testnet network settings
 crates/core/                   # Config, PG row mapping, Redis/memory cache, external-service traits/clients
 crates/api/                    # Axum V1/V2 API (see docs/route-inventory.md)
 tests/parity/                  # Parity diff runner, Nginx shadow sidecar, seed.sql, cases.txt
@@ -55,5 +56,7 @@ cannot cause duplicate side effects.
 The sidecar binds to `127.0.0.1` by default; use `--bind 0.0.0.0` for a
 standalone Kubernetes Pod. Container images are built from the `api` and
 `diff-sidecar` targets of `Dockerfile` and published to GHCR by GitHub Actions.
+The API image includes both network settings files; select the network using
+`CKB_NET_MODE=mainnet` or `CKB_NET_MODE=testnet` without mounting a settings volume.
 
 See `docs/deployment.md` for the full deployment guide (build, configuration, systemd, Nginx shadow mirroring, rollout/rollback), and `docs/2026-12-11-rust-rewrite-plan.md` for the Nginx `mirror` configuration.

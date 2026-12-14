@@ -18,6 +18,7 @@ USER 10001:10001
 
 FROM runtime AS api
 COPY --from=builder /src/target/release/ckb-explorer-rust /usr/local/bin/ckb-explorer-rust
+COPY config/settings.mainnet.yml config/settings.testnet.yml /app/config/
 ENV PORT=3001
 EXPOSE 3001
 ENTRYPOINT ["ckb-explorer-rust"]
