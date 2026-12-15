@@ -48,8 +48,28 @@ async fn pg_blocks_and_tx() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.api+json; charset=utf-8")
+    );
+    assert_eq!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=0, private, must-revalidate")
+    );
     let v = j(r).await;
     assert_eq!(v["meta"]["total"], 1);
+    assert_eq!(v["meta"]["total_pages"], 1);
+    assert_eq!(v["meta"]["page_size"], 10);
+    assert!(v["meta"].get("is_first_page").is_none());
+    assert_eq!(v["data"][0]["type"], "block_list");
+    assert_eq!(
+        v["data"][0]["attributes"]["miner_hash"],
+        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    );
     assert_eq!(v["data"][0]["attributes"]["number"], "1"); // stringified
     assert_eq!(v["data"][0]["attributes"]["transactions_count"], "1");
     let r = app
@@ -58,6 +78,7 @@ async fn pg_blocks_and_tx() {
         .await
         .unwrap();
     let v = j(r).await;
+    assert_eq!(v["data"]["type"], "block");
     assert_eq!(v["data"]["attributes"]["timestamp"], "1700000000000");
     assert_eq!(v["data"]["attributes"]["miner_reward"], "100001000");
     let r = app
@@ -66,6 +87,7 @@ async fn pg_blocks_and_tx() {
         .await
         .unwrap();
     let v = j(r).await;
+    assert_eq!(v["data"]["type"], "ckb_transaction");
     assert_eq!(v["data"]["attributes"]["transaction_hash"], TX_HASH);
     assert_eq!(v["data"]["attributes"]["block_number"], "1");
     let r = app
@@ -74,7 +96,23 @@ async fn pg_blocks_and_tx() {
         .await
         .unwrap();
     let v = j(r).await;
+    assert!(v.get("meta").is_none());
+    assert_eq!(v["data"][0]["type"], "ckb_transaction_list");
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/transactions?page=1&page_size=10"))
+        .await
+        .unwrap();
+    let v = j(r).await;
     assert_eq!(v["meta"]["total"], 2);
+    assert_eq!(v["data"][0]["type"], "ckb_transaction_list");
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/statistics"))
+        .await
+        .unwrap();
+    let v = j(r).await;
+    assert_eq!(v["data"]["type"], "index_statistic");
 }
 
 #[tokio::test]

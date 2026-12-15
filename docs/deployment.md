@@ -87,10 +87,18 @@ production — those are for local test databases only.
 ```bash
 # Database (same PostgreSQL as Rails; use a read-only user during shadow phase)
 DATABASE_URL=postgres://user:pass@db-host:5432/ckb_explorer
+# Optional DB guardrails (defaults: 10 connections, 15000ms statement timeout; 0 disables timeout)
+# DB_MAX_CONNECTIONS=10
+# DB_STATEMENT_TIMEOUT_MS=15000
 
-# Optional. Leave unset during shadow deployment to use the in-memory cache
-# fallback and avoid touching the production Redis keyspace.
-# REDIS_URL=redis://redis-host:6379/1
+# Required. Startup fails if REDIS_URL is missing or Redis is unreachable
+# (in-process memory cache is disabled). All keys are prefixed with `ckb_explorer_rust:`.
+REDIS_URL=redis://redis-host:6379/1
+
+# Logging (defaults: LOG_FORMAT=json, ANSI disabled; set LOG_FORMAT=text for plain text)
+# LOG_FORMAT=json
+# LOG_ANSI=false
+# RUST_LOG=info,sqlx::query=warn
 
 PORT=3001                        # internal only; Nginx proxies to it
 SECRET_KEY_BASE=<same value as production Rails>   # Portfolio JWT compatibility
@@ -152,12 +160,20 @@ sudo journalctl -u ckb-explorer-rust -f
 /opt/ckb-explorer-rust/diff-sidecar \
   --rails http://127.0.0.1:3000 \
   --rust  http://127.0.0.1:3001 \
-  --port 4000
+  --port 4000 \
+  --timeout-ms 15000 \
+  --summary-secs 60
 ```
 
+- On startup, emits a JSON line (`"event": "startup"`) with listen address,
+  upstream URLs, timeout, and summary interval.
 - Mirrored read requests are replayed concurrently to Rails and Rust;
-  mismatches (status, key headers, strict JSON types/values, CSV bytes) are
-  emitted as JSON lines on stdout. Identical responses produce no line.
+  mismatches (`"event": "diff"`) and upstream failures/timeouts
+  (`"event": "replay_error"`) are emitted as JSON lines on stdout.
+- Every `--summary-secs` seconds (default `60`), emits an `"event": "summary"`
+  JSON line with window and cumulative counts (`total`, `replayed`, `matched`,
+  `diffed`, `failed`, `write_skipped`, `match_rate_pct`) plus Rails/Rust avg and
+  max latencies.
 - Mirrored **write** requests are never replayed; a single
   `{"method": "...", "path": "...", "write_only": true}` JSON line is emitted
   instead. For Kubernetes, deploy the sidecar independently with a ClusterIP

@@ -1,6 +1,7 @@
 use serde_json::{Map, Value};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{Column, Row, TypeInfo};
+use std::str::FromStr;
 
 /// Tables with a `deleted_at` (paranoia) column — legacy always filters these out.
 pub const SOFT_DELETE_TABLES: &[&str] = &[
@@ -8,6 +9,32 @@ pub const SOFT_DELETE_TABLES: &[&str] = &[
     "fiber_graph_nodes",
     "fiber_udt_cfg_infos",
 ];
+
+/// Large tables whose unfiltered total row counts are maintained in `table_record_counts`
+/// by the legacy syncer (avoiding multi-second full-table `SELECT count(*)` scans).
+pub const COUNTER_CACHE_TABLES: &[&str] = &["blocks", "ckb_transactions"];
+
+/// `bytea` columns where Rails stores raw UTF-8 strings (bech32 addresses, txids, etc.)
+/// rather than binary hashes (`attribute :..., :ckb_hash`).
+const UTF8_TEXT_BYTEA_COLS: &[&str] = &[
+    "address_hash",
+    "issuer_address",
+    "txid",
+    "miner_hash",
+];
+
+/// `bytea` columns where legacy ActiveRecord does NOT declare `:ckb_hash`, so production
+/// stores `"0x..."` ASCII bytes directly in `bytea` (while some fixtures store 32 raw bytes).
+const ASCII_HEX_OR_BIN_BYTEA_COLS: &[&str] = &[
+    "lock_hash",
+    "miner_lock_hash",
+    "largest_tx_hash",
+    "previous_tx_hash",
+    "data_hash",
+    "type_hash",
+    "pre_udt_hash",
+];
+
 pub fn soft_delete_clause(table: &str, existing_where: &str) -> String {
     if !SOFT_DELETE_TABLES.contains(&table) {
         return existing_where.to_string();
@@ -22,18 +49,59 @@ pub fn soft_delete_clause(table: &str, existing_where: &str) -> String {
 }
 
 pub async fn connect(url: &Option<String>) -> Option<PgPool> {
+    connect_with_options(url, 10, 15_000).await
+}
+
+pub async fn connect_with_options(
+    url: &Option<String>,
+    max_connections: u32,
+    statement_timeout_ms: u64,
+) -> Option<PgPool> {
     let url = url.as_ref()?;
-    match PgPoolOptions::new().max_connections(5).connect(url).await {
+    let mut opts = match PgConnectOptions::from_str(url) {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!(error = %e, "invalid DATABASE_URL, continuing without DB");
+            return None;
+        }
+    };
+    if statement_timeout_ms > 0 {
+        opts = opts.options([("statement_timeout", format!("{statement_timeout_ms}ms"))]);
+    }
+    match PgPoolOptions::new()
+        .max_connections(max_connections.max(1))
+        .connect_with(opts)
+        .await
+    {
         Ok(p) => Some(p),
         Err(e) => {
-            tracing::warn!("postgres connect failed, continuing without DB: {e}");
+            tracing::warn!(error = %e, "postgres connect failed, continuing without DB");
             None
         }
     }
 }
 
-/// Convert a PG row to a JSON map: bytea -> 0xhex string, bigint/numeric -> string,
-/// int -> number, bool/text/timestamp preserved. Matches legacy `.to_s` tendency for big values.
+/// Decode a PG `bytea` column according to legacy Rails ActiveRecord conventions.
+pub fn decode_bytea_col(name: &str, b: &[u8]) -> Value {
+    if UTF8_TEXT_BYTEA_COLS.contains(&name) {
+        return match std::str::from_utf8(b) {
+            Ok(s) => Value::String(s.to_string()),
+            Err(_) => Value::String(format!("0x{}", hex::encode(b))),
+        };
+    }
+    if ASCII_HEX_OR_BIN_BYTEA_COLS.contains(&name)
+        && b.starts_with(b"0x")
+        && b.iter().all(|c| c.is_ascii_graphic())
+    {
+        if let Ok(s) = std::str::from_utf8(b) {
+            return Value::String(s.to_string());
+        }
+    }
+    Value::String(format!("0x{}", hex::encode(b)))
+}
+
+/// Convert a PG row to a JSON map: bytea -> 0xhex string (or UTF-8 for legacy text-bytea cols),
+/// bigint/numeric -> string, int -> number, bool/text/timestamp preserved.
 pub fn row_to_map(row: &sqlx::postgres::PgRow) -> Map<String, Value> {
     let mut map = Map::new();
     for col in row.columns() {
@@ -48,17 +116,7 @@ pub fn row_to_map(row: &sqlx::postgres::PgRow) -> Map<String, Value> {
             }
         } else if tn == "BYTEA" {
             match row.try_get::<Option<Vec<u8>>, _>(name) {
-                Ok(Some(b)) => {
-                    // Legacy ckb_hash text columns store raw UTF-8 bytes of the string.
-                    if ["address_hash", "issuer_address", "txid"].contains(&name) {
-                        match String::from_utf8(b.clone()) {
-                            Ok(s) => Value::String(s),
-                            Err(_) => Value::String(format!("0x{}", hex::encode(&b))),
-                        }
-                    } else {
-                        Value::String(format!("0x{}", hex::encode(b)))
-                    }
-                }
+                Ok(Some(b)) => decode_bytea_col(name, &b),
                 Ok(None) => Value::Null,
                 Err(_) => Value::Null,
             }
@@ -132,8 +190,21 @@ pub async fn list_rows(pool: &PgPool, sql: &str) -> Result<Vec<Map<String, Value
     Ok(rows.iter().map(row_to_map).collect())
 }
 
-/// Page a table with validated (internal-constant) identifiers. `where_sql` must use ?-free
+/// Fast indexed count lookup from `table_record_counts` (matches legacy `TableRecordCount.find_by`).
+pub async fn table_record_count(pool: &PgPool, table: &str) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT count FROM table_record_counts WHERE table_name = $1 LIMIT 1",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .map(|opt| opt.flatten())
+}
+
+/// Page a table with validated (internal-constant) identifiers. `where_clause` must use ?-free
 /// internal constants or already-bound literals from handler code (never raw user input).
+/// For large tables in `COUNTER_CACHE_TABLES` with no filter, reads `table_record_counts`
+/// instead of running an expensive full-table `SELECT count(*)`.
 pub async fn page_table(
     pool: &PgPool,
     table: &str,
@@ -146,12 +217,22 @@ pub async fn page_table(
     let where_clause_owned = soft_delete_clause(table, where_clause);
     let where_clause = where_clause_owned.as_str();
     let dir = if asc { "ASC" } else { "DESC" };
-    let total_sql = if where_clause.is_empty() {
-        format!("SELECT count(*) FROM {table}")
+    let total: i64 = if where_clause.is_empty() && COUNTER_CACHE_TABLES.contains(&table) {
+        if let Some(cached) = table_record_count(pool, table).await? {
+            cached
+        } else {
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(pool)
+                .await?
+        }
     } else {
-        format!("SELECT count(*) FROM {table} WHERE {where_clause}")
+        let total_sql = if where_clause.is_empty() {
+            format!("SELECT count(*) FROM {table}")
+        } else {
+            format!("SELECT count(*) FROM {table} WHERE {where_clause}")
+        };
+        sqlx::query_scalar(&total_sql).fetch_one(pool).await?
     };
-    let total: i64 = sqlx::query_scalar(&total_sql).fetch_one(pool).await?;
     let offset = (page - 1).max(0) * per;
     let sql = if where_clause.is_empty() {
         format!("SELECT * FROM {table} ORDER BY {order_col} {dir} LIMIT {per} OFFSET {offset}")
@@ -159,6 +240,54 @@ pub async fn page_table(
         format!("SELECT * FROM {table} WHERE {where_clause} ORDER BY {order_col} {dir} LIMIT {per} OFFSET {offset}")
     };
     Ok((list_rows(pool, &sql).await?, total))
+}
+
+/// Rows-only pagination without running `SELECT count(*)`.
+pub async fn page_table_rows(
+    pool: &PgPool,
+    table: &str,
+    columns: &str,
+    order_expr: &str,
+    page: i64,
+    per: i64,
+    where_clause: &str,
+) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
+    let where_clause_owned = soft_delete_clause(table, where_clause);
+    let where_clause = where_clause_owned.as_str();
+    let offset = (page - 1).max(0) * per;
+    let sql = if where_clause.is_empty() {
+        format!("SELECT {columns} FROM {table} ORDER BY {order_expr} LIMIT {per} OFFSET {offset}")
+    } else {
+        format!("SELECT {columns} FROM {table} WHERE {where_clause} ORDER BY {order_expr} LIMIT {per} OFFSET {offset}")
+    };
+    list_rows(pool, &sql).await
+}
+
+/// Deferred-join pagination (legacy `fast_page` equivalent) to avoid scanning wide rows before OFFSET.
+#[allow(clippy::too_many_arguments)]
+pub async fn fast_page_table_rows(
+    pool: &PgPool,
+    table: &str,
+    columns: &str,
+    order_col: &str,
+    asc: bool,
+    page: i64,
+    per: i64,
+    where_clause: &str,
+) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
+    let where_clause_owned = soft_delete_clause(table, where_clause);
+    let where_clause = where_clause_owned.as_str();
+    let dir = if asc { "ASC" } else { "DESC" };
+    let offset = (page - 1).max(0) * per;
+    let inner_where = if where_clause.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {where_clause}")
+    };
+    let sql = format!(
+        "SELECT {columns} FROM {table} t JOIN (SELECT id FROM {table}{inner_where} ORDER BY {order_col} {dir} LIMIT {per} OFFSET {offset}) fp ON fp.id = t.id ORDER BY t.{order_col} {dir}"
+    );
+    list_rows(pool, &sql).await
 }
 
 pub async fn one_where(
@@ -187,9 +316,12 @@ pub async fn one_where(
 pub enum Bound {
     Text(String),
     Int(i64),
+    Bytes(Vec<u8>),
+    BytesList(Vec<Vec<u8>>),
     IntList(Vec<i64>),
     TextList(Vec<String>),
 }
+
 pub async fn list_bound(
     pool: &PgPool,
     sql: &str,
@@ -200,10 +332,45 @@ pub async fn list_bound(
         q = match p {
             Bound::Text(s) => q.bind(s.clone()),
             Bound::Int(n) => q.bind(*n),
+            Bound::Bytes(b) => q.bind(b.clone()),
+            Bound::BytesList(v) => q.bind(v.clone()),
             Bound::IntList(v) => q.bind(v.clone()),
             Bound::TextList(v) => q.bind(v.clone()),
         };
     }
     let rows = q.fetch_all(pool).await?;
     Ok(rows.iter().map(row_to_map).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_bytea_col;
+    use serde_json::Value;
+
+    #[test]
+    fn decodes_miner_hash_as_utf8() {
+        let addr = "ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqw6vjzy9kahx3lyvlgap8dp8ewd8g80pcgcexzrj";
+        assert_eq!(
+            decode_bytea_col("miner_hash", addr.as_bytes()),
+            Value::String(addr.to_string())
+        );
+    }
+
+    #[test]
+    fn decodes_ascii_hex_and_binary_hash_columns() {
+        let ascii_hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        assert_eq!(
+            decode_bytea_col("lock_hash", ascii_hash.as_bytes()),
+            Value::String(ascii_hash.to_string())
+        );
+        let raw_hash = vec![0x11u8; 32];
+        assert_eq!(
+            decode_bytea_col("lock_hash", &raw_hash),
+            Value::String(ascii_hash.to_string())
+        );
+        assert_eq!(
+            decode_bytea_col("block_hash", &raw_hash),
+            Value::String(ascii_hash.to_string())
+        );
+    }
 }

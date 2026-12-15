@@ -39,26 +39,26 @@ pub fn parse_pagination(q: &Map<String, Value>) -> Result<Pagination, String> {
     Ok(Pagination { page, per_page })
 }
 
-/// v1 Pagy/Kaminari-style meta used by legacy controllers (subset).
-pub fn pagination_meta(page: i64, per_page: i64, total: i64, _base: &str) -> Value {
-    let pages = if per_page == 0 {
+/// v1 FastJsonapi::PaginationMetaGenerator meta shape: { total, page_size, total_pages }.
+pub fn pagination_meta(_page: i64, per_page: i64, total: i64, _base: &str) -> Value {
+    let pages = if per_page <= 0 {
         0
     } else {
         (total + per_page - 1) / per_page
     };
     serde_json::json!({
-        "total": total, "page": page, "page_size": per_page,
-        "total_pages": pages, "is_first_page": page <= 1, "is_last_page": page >= pages,
-        "prev_page": if page > 1 { serde_json::json!(page - 1) } else { Value::Null },
-        "next_page": if page < pages { serde_json::json!(page + 1) } else { Value::Null },
+        "total": total,
+        "page_size": per_page,
+        "total_pages": pages,
     })
 }
 
-/// Sort alias mapping replicated from legacy blocks controller etc.
+/// Sort alias mapping replicated from legacy blocks/transactions controllers.
 pub fn sort_alias(field: &str) -> &str {
     match field {
         "height" => "number",
         "transactions" => "ckb_transactions_count",
+        "capacity" => "capacity_involved",
         other => other,
     }
 }

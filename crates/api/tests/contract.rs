@@ -97,9 +97,37 @@ async fn v1_blocks_list_and_sort() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.api+json; charset=utf-8")
+    );
+    assert_eq!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=0, private, must-revalidate")
+    );
     let v = body_json(r).await;
     assert_eq!(v["meta"]["total"], 0);
+    let mut meta_keys: Vec<&str> = v["meta"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    meta_keys.sort();
+    assert_eq!(meta_keys, vec!["page_size", "total", "total_pages"]);
     assert!(v["data"].is_array());
+    // Homepage query (no page/page_size) omits meta, matching Rails BlockListSerializer
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/blocks"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert!(v.get("meta").is_none());
     let r = app()
         .oneshot(v1_req("GET", "/api/v1/blocks?sort=bogus.desc"))
         .await

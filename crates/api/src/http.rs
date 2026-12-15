@@ -9,15 +9,35 @@ use std::collections::HashMap;
 
 pub type Q = HashMap<String, String>;
 
+pub const JSON_API_CONTENT_TYPE: &str = "application/vnd.api+json; charset=utf-8";
+
 pub fn err(err: ApiError) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(error_body(&err))).into_response()
+    let mut resp = (status, Json(error_body(&err))).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
+    );
+    resp
 }
 pub fn err_empty_404() -> Response {
     (StatusCode::NOT_FOUND, "").into_response()
 }
 pub fn json(v: Value) -> Response {
-    Json(v).into_response()
+    let mut resp = Json(v).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
+    );
+    resp
+}
+pub fn json_status(status: StatusCode, v: Value) -> Response {
+    let mut resp = (status, Json(v)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
+    );
+    resp
 }
 pub fn with_cache_control(mut resp: Response, cc: &str) -> Response {
     resp.headers_mut().insert(
@@ -33,7 +53,7 @@ pub fn etag_resp(v: Value, etag_src: &str) -> Response {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    let mut resp = Json(v).into_response();
+    let mut resp = json(v);
     resp.headers_mut()
         .insert(header::ETAG, format!("W/\"{h:x}\"").parse().unwrap());
     resp
@@ -45,6 +65,9 @@ pub fn v1_data(id: &Value, typ: &str, attrs: Value) -> Value {
 }
 pub fn v1_list(items: Vec<(Value, Value)>, typ: &str, meta: Value) -> Value {
     serde_json::json!({ "data": items.into_iter().map(|(id, attrs)| serde_json::json!({"id": id, "type": typ, "attributes": attrs})).collect::<Vec<_>>(), "meta": meta })
+}
+pub fn v1_list_no_meta(items: Vec<(Value, Value)>, typ: &str) -> Value {
+    serde_json::json!({ "data": items.into_iter().map(|(id, attrs)| serde_json::json!({"id": id, "type": typ, "attributes": attrs})).collect::<Vec<_>>() })
 }
 
 /// V2 response helpers

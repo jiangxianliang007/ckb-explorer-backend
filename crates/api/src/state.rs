@@ -1,5 +1,5 @@
-use ckb_explorer_core::cache::CacheStore;
-use ckb_explorer_core::{cache::Cache, config::Config, db, external::*};
+use ckb_explorer_core::cache::{Cache, CacheStore, NoopCache};
+use ckb_explorer_core::{config::Config, db, external::*};
 use sqlx::postgres::PgPool;
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub struct AppState {
     pub cfg: Config,
     pub pool: Option<PgPool>,
-    pub cache: Arc<Cache>,
+    pub cache: Arc<dyn CacheStore>,
     pub cota: Arc<dyn CotaClient>,
     pub das: Arc<dyn DasClient>,
     pub btc: Arc<dyn RpcClient>,
@@ -50,10 +50,15 @@ impl RpcClient for FakeExt {
 }
 
 impl AppState {
-    pub async fn from_config(cfg: Config) -> Self {
-        let pool = db::connect(&cfg.database_url).await;
-        let cache = Arc::new(Cache::new(&cfg.redis_url).await);
-        Self {
+    pub async fn from_config(cfg: Config) -> anyhow::Result<Self> {
+        let pool = db::connect_with_options(
+            &cfg.database_url,
+            cfg.db_max_connections,
+            cfg.db_statement_timeout_ms,
+        )
+        .await;
+        let cache: Arc<dyn CacheStore> = Arc::new(Cache::connect(&cfg.redis_url).await?);
+        Ok(Self {
             cota: Arc::new(HttpExternal::new(cfg.cota_aggregator_url.clone())),
             das: Arc::new(HttpExternal::new(Some(cfg.das_indexer_url.clone()))),
             btc: Arc::new(HttpExternal::new(cfg.bitcoin_node_url.clone())),
@@ -65,14 +70,14 @@ impl AppState {
             cfg,
             pool,
             cache,
-        }
+        })
     }
     pub fn for_tests(pool: Option<PgPool>) -> Self {
         let fake: Arc<FakeExt> = Arc::new(FakeExt);
         Self {
             cfg: Config::default(),
             pool,
-            cache: Arc::new(Cache::memory()),
+            cache: Arc::new(NoopCache),
             cota: fake.clone(),
             das: fake.clone(),
             btc: fake.clone(),

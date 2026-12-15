@@ -9,7 +9,6 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use ckb_explorer_core::cache::CacheStore;
 use ckb_explorer_core::external::RpcClient as _;
 use serde_json::{Map, Value};
 
@@ -39,13 +38,11 @@ async fn generic_show(s: &AppState, table: &str, col: &str, id: &str) -> Respons
     }
 }
 async fn find_tx_row(s: &AppState, hash: &str) -> Option<Map<String, Value>> {
-    let hex = hash.strip_prefix("0x").unwrap_or(hash);
-    one_sql(
+    let raw = hex_bytes(hash)?;
+    one_bound(
         s,
-        &format!(
-            "SELECT * FROM ckb_transactions WHERE encode(tx_hash,'hex')='{}' LIMIT 1",
-            hex
-        ),
+        "SELECT * FROM ckb_transactions WHERE tx_hash = $1 LIMIT 1",
+        &[bytes(raw)],
     )
     .await
 }
@@ -160,11 +157,10 @@ async fn btc_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
     }
     if !any_ok && !txids.is_empty() {
         // Legacy: rescue StandardError -> render json: {}, status: :not_found
-        return (
+        return json_status(
             axum::http::StatusCode::NOT_FOUND,
-            Json(serde_json::json!({})),
-        )
-            .into_response();
+            serde_json::json!({}),
+        );
     }
     json(Value::Object(out))
 }
@@ -660,7 +656,16 @@ async fn stats_contract_dist(State(s): State<AppState>, Query(q): Query<Q>) -> R
         )
         .await
     } else {
-        all_bound(&s, &format!("SELECT * FROM contracts WHERE {active} AND encode(type_hash,'hex') = ANY($1) LIMIT 1000"), &[text_list(&hashes)]).await
+        let mut variants = Vec::new();
+        for h in &hashes {
+            variants.extend(hash_bytea_variants(h));
+        }
+        all_bound(
+            &s,
+            &format!("SELECT * FROM contracts WHERE {active} AND type_hash = ANY($1) LIMIT 1000"),
+            &[bytes_list(variants)],
+        )
+        .await
     };
     fn ckb_amount_json(shannon: &str) -> Value {
         // Exact decimal: value = shannon / 10^8 truncated to 8 dp, rendered as JSON number (no f64).
@@ -1076,8 +1081,8 @@ async fn btc_stats(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
 async fn btc_addr_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     match one_bound(
         &s,
-        "SELECT * FROM bitcoin_addresses WHERE encode(address_hash,'hex') = $1 LIMIT 1",
-        &[txt(&hex::encode(id.as_bytes()))],
+        "SELECT * FROM bitcoin_addresses WHERE address_hash = $1 LIMIT 1",
+        &[bytes(id.as_bytes().to_vec())],
     )
     .await
     {
@@ -1098,28 +1103,48 @@ async fn btc_addr_rgb_cells(
     Path(id): Path<String>,
     Query(q): Query<Q>,
 ) -> Response {
-    if one_bound(
+    let Some(ba) = one_bound(
         &s,
-        "SELECT * FROM bitcoin_addresses WHERE encode(address_hash,'hex') = $1 LIMIT 1",
-        &[txt(&hex::encode(id.as_bytes()))],
+        "SELECT id FROM bitcoin_addresses WHERE address_hash = $1 LIMIT 1",
+        &[bytes(id.as_bytes().to_vec())],
     )
     .await
-    .is_none()
-    {
+    else {
         return e2(
             2009,
             "address not found",
             "No address found by given address hash or lock hash",
             404,
         );
-    }
-    generic_list(&s, &q, "cell_outputs", "id", "").await
+    };
+    let (page, per) = match pagination(&q) {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let baid: i64 = get_str(&ba, "id").parse().unwrap_or(-1);
+    let offset = (page - 1).max(0) * per;
+    let rows = all_bound(
+        &s,
+        "SELECT co.* FROM cell_outputs_live co JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id WHERE bv.bitcoin_address_id = $1 ORDER BY co.id DESC LIMIT $2 OFFSET $3",
+        &[int(baid), int(per), int(offset)],
+    )
+    .await;
+    let total = count_bound(
+        &s,
+        "SELECT count(*) AS c FROM cell_outputs_live co JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id WHERE bv.bitcoin_address_id = $1",
+        &[int(baid)],
+    )
+    .await;
+    with_cache_control(
+        json(v2_list(rows.iter().map(generic_v2).collect(), total, per)),
+        "max-age=60, public, must-revalidate, stale-while-revalidate=10",
+    )
 }
 async fn btc_addr_udt_accounts(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(ba) = one_bound(
         &s,
-        "SELECT id FROM bitcoin_addresses WHERE encode(address_hash,'hex') = $1 LIMIT 1",
-        &[txt(&hex::encode(id.as_bytes()))],
+        "SELECT id FROM bitcoin_addresses WHERE address_hash = $1 LIMIT 1",
+        &[bytes(id.as_bytes().to_vec())],
     )
     .await
     else {
@@ -1208,15 +1233,18 @@ async fn scripts_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respons
 async fn find_contracts(s: &AppState, q: &Q) -> Vec<Map<String, Value>> {
     let ht = q.get("hash_type").cloned().unwrap_or_default();
     let ch = q.get("code_hash").cloned().unwrap_or_default();
-    let hex = ch.trim_start_matches("0x");
+    if ch.is_empty() {
+        return vec![];
+    }
     let col = match ht.as_str() {
         "data" | "data1" | "data2" => "data_hash",
-        _ => "type_hash",
+        "type" => "type_hash",
+        _ => return vec![],
     };
     all_bound(
         s,
-        &format!("SELECT * FROM contracts WHERE encode({col},'hex') = $1 LIMIT 100"),
-        &[txt(hex)],
+        &format!("SELECT * FROM contracts WHERE {col} = ANY($1) LIMIT 100"),
+        &[bytes_list(hash_bytea_variants(&ch))],
     )
     .await
 }
@@ -1381,18 +1409,67 @@ async fn script_tx_item(s: &AppState, r: &Map<String, Value>) -> Value {
 }
 
 async fn script_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    if find_contracts(&s, &q).await.is_empty() {
+    let cs = find_contracts(&s, &q).await;
+    if cs.is_empty() {
         return notfound();
     }
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    // contract-linked txs via cell_dependencies (legacy restrict=false path); fallback all txs page
-    let rows = all(&s, &format!("SELECT DISTINCT t.* FROM ckb_transactions t JOIN cell_dependencies cd ON cd.ckb_transaction_id = t.id ORDER BY t.block_number DESC, t.tx_index DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per)).await;
-    let total = count_sql(
+    let deployed_ids: Vec<String> = cs
+        .iter()
+        .map(|r| get_str(r, "deployed_cell_output_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    let mut cell_ids: Vec<String> = if deployed_ids.is_empty() {
+        vec![]
+    } else {
+        all_bound(
+            &s,
+            "SELECT DISTINCT contract_cell_id FROM cell_deps_out_points WHERE deployed_cell_output_id = ANY($1) AND contract_cell_id IS NOT NULL",
+            &[int_list(&deployed_ids)],
+        )
+        .await
+        .iter()
+        .map(|r| get_str(r, "contract_cell_id"))
+        .filter(|x| !x.is_empty())
+        .collect()
+    };
+    if cell_ids.is_empty() {
+        cell_ids = cs
+            .iter()
+            .map(|r| get_str(r, "contract_cell_id"))
+            .filter(|x| !x.is_empty())
+            .collect();
+    }
+    if cell_ids.is_empty() {
+        return json(
+            serde_json::json!({"data": {"ckb_transactions": []}, "meta": {"total": 0, "page_size": per}}),
+        );
+    }
+    let limit = s.cfg.query_default_limit.max(1);
+    let restrict_clause = if q.get("restrict").map(|v| v.as_str()) == Some("true") {
+        " AND cd.is_used = true"
+    } else {
+        ""
+    };
+    let base_sql = format!(
+        "SELECT t.* FROM ckb_transactions t JOIN cell_dependencies cd ON cd.ckb_transaction_id = t.id WHERE cd.contract_cell_id = ANY($1){restrict_clause} ORDER BY cd.block_number DESC NULLS LAST, cd.tx_index DESC NULLS LAST LIMIT {limit}"
+    );
+    let offset = (page - 1).max(0) * per;
+    let rows = all_bound(
         &s,
-        "SELECT count(DISTINCT ckb_transaction_id) FROM cell_dependencies",
+        &format!(
+            "SELECT * FROM ({base_sql}) sub ORDER BY block_number DESC, tx_index DESC LIMIT {per} OFFSET {offset}"
+        ),
+        &[int_list(&cell_ids)],
+    )
+    .await;
+    let total = count_bound(
+        &s,
+        &format!("SELECT count(*) AS c FROM ({base_sql}) sub"),
+        &[int_list(&cell_ids)],
     )
     .await;
     let mut items = Vec::new();
@@ -1435,18 +1512,92 @@ async fn script_cells(s: AppState, q: Q, deployed: bool) -> Response {
             "max-age=15, public, must-revalidate, stale-while-revalidate=5",
         );
     }
-    match page_rows(&s, "cell_outputs", "id", false, page, per, "").await {
-        Ok((rows, total)) => {
-            let resp = json(
-                serde_json::json!({"data": {"referring_cells": rows.iter().map(cell_pick).collect::<Vec<_>>()}, "meta": {"total": total, "page_size": per}}),
-            );
-            with_cache_control(
-                resp,
-                "max-age=15, public, must-revalidate, stale-while-revalidate=5",
-            )
+    // Referring cells: bounded by query_default_limit and filtered by contract lock/type script code_hash (matches Contract.referring_cells_query).
+    let mut lock_hashes: Vec<Vec<u8>> = Vec::new();
+    let mut type_hashes: Vec<Vec<u8>> = Vec::new();
+    for c in &cs {
+        let is_lock = c
+            .get("is_lock_script")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_type = c
+            .get("is_type_script")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        for field in ["type_hash", "data_hash"] {
+            let h = get_str(c, field);
+            if let Some(raw) = hex_bytes(&h) {
+                if is_lock {
+                    lock_hashes.push(raw);
+                } else if is_type {
+                    type_hashes.push(raw);
+                }
+            }
         }
-        Err(_) => notfound(),
     }
+    let limit = s.cfg.query_default_limit.max(1);
+    let offset = (page - 1).max(0) * per;
+    let (rows, total) = if !lock_hashes.is_empty() && !type_hashes.is_empty() {
+        let base = format!(
+            "SELECT co.* FROM cell_outputs_live co JOIN lock_scripts ls ON ls.id = co.lock_script_id JOIN type_scripts ts ON ts.id = co.type_script_id WHERE ls.code_hash = ANY($1) AND ts.code_hash = ANY($2) ORDER BY co.block_timestamp DESC, co.cell_index DESC LIMIT {limit}"
+        );
+        let rows = all_bound(
+            &s,
+            &format!("SELECT * FROM ({base}) sub ORDER BY block_timestamp DESC, cell_index DESC LIMIT {per} OFFSET {offset}"),
+            &[bytes_list(lock_hashes.clone()), bytes_list(type_hashes.clone())],
+        )
+        .await;
+        let total = count_bound(
+            &s,
+            &format!("SELECT count(*) AS c FROM ({base}) sub"),
+            &[bytes_list(lock_hashes), bytes_list(type_hashes)],
+        )
+        .await;
+        (rows, total)
+    } else if !lock_hashes.is_empty() {
+        let base = format!(
+            "SELECT co.* FROM cell_outputs_live co JOIN lock_scripts ls ON ls.id = co.lock_script_id WHERE ls.code_hash = ANY($1) ORDER BY co.block_timestamp DESC, co.cell_index DESC LIMIT {limit}"
+        );
+        let rows = all_bound(
+            &s,
+            &format!("SELECT * FROM ({base}) sub ORDER BY block_timestamp DESC, cell_index DESC LIMIT {per} OFFSET {offset}"),
+            &[bytes_list(lock_hashes.clone())],
+        )
+        .await;
+        let total = count_bound(
+            &s,
+            &format!("SELECT count(*) AS c FROM ({base}) sub"),
+            &[bytes_list(lock_hashes)],
+        )
+        .await;
+        (rows, total)
+    } else if !type_hashes.is_empty() {
+        let base = format!(
+            "SELECT co.* FROM cell_outputs_live co JOIN type_scripts ts ON ts.id = co.type_script_id WHERE ts.code_hash = ANY($1) ORDER BY co.block_timestamp DESC, co.cell_index DESC LIMIT {limit}"
+        );
+        let rows = all_bound(
+            &s,
+            &format!("SELECT * FROM ({base}) sub ORDER BY block_timestamp DESC, cell_index DESC LIMIT {per} OFFSET {offset}"),
+            &[bytes_list(type_hashes.clone())],
+        )
+        .await;
+        let total = count_bound(
+            &s,
+            &format!("SELECT count(*) AS c FROM ({base}) sub"),
+            &[bytes_list(type_hashes)],
+        )
+        .await;
+        (rows, total)
+    } else {
+        (vec![], 0)
+    };
+    let resp = json(
+        serde_json::json!({"data": {"referring_cells": rows.iter().map(cell_pick).collect::<Vec<_>>()}, "meta": {"total": total, "page_size": per}}),
+    );
+    with_cache_control(
+        resp,
+        "max-age=15, public, must-revalidate, stale-while-revalidate=5",
+    )
 }
 
 // ---------- Portfolio ----------
@@ -2089,11 +2240,13 @@ async fn txs_list(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     generic_list(&s, &q, "ckb_transactions", "id", "").await
 }
 async fn tx_show_g(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let hex = id.trim_start_matches("0x");
+    let Some(raw) = hex_bytes(&id) else {
+        return notfound();
+    };
     match one_bound(
         &s,
-        "SELECT * FROM ckb_transactions WHERE encode(tx_hash,'hex') = $1 LIMIT 1",
-        &[txt(hex)],
+        "SELECT * FROM ckb_transactions WHERE tx_hash = $1 LIMIT 1",
+        &[bytes(raw)],
     )
     .await
     {
