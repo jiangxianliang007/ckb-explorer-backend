@@ -90,6 +90,15 @@ async fn pg_blocks_and_tx() {
     assert_eq!(v["data"]["type"], "ckb_transaction");
     assert_eq!(v["data"]["attributes"]["transaction_hash"], TX_HASH);
     assert_eq!(v["data"]["attributes"]["block_number"], "1");
+    // display_outputs values are stringified (CkbUtils.hash_value_to_s) and INT2 status decodes accurately.
+    let outs = v["data"]["attributes"]["display_outputs"]
+        .as_array()
+        .unwrap();
+    assert!(!outs.is_empty());
+    assert!(outs[0]["id"].is_string());
+    assert!(outs[0]["cell_index"].is_string());
+    assert_eq!(outs[0]["status"], "live");
+    assert_eq!(outs[0]["consumed_tx_hash"], "");
     let r = app
         .clone()
         .oneshot(v1("/api/v1/transactions"))

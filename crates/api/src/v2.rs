@@ -897,12 +897,71 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
     } else {
         Value::Null
     };
+    let page_url_for = |p: i64| -> String {
+        let mut parts: Vec<String> = q
+            .iter()
+            .filter(|(k, _)| k.as_str() != "page")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        parts.sort();
+        parts.push(format!("page={p}"));
+        format!("/api/v2/nft/items?{}", parts.join("&"))
+    };
+    let scaffold_url = {
+        let mut parts: Vec<String> = q
+            .iter()
+            .filter(|(k, _)| k.as_str() != "page")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        parts.sort();
+        parts.push("page=__pagy_page__".to_string());
+        format!("/api/v2/nft/items?{}", parts.join("&"))
+    };
+    let prev_url = prev
+        .as_i64()
+        .map(&page_url_for)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let next_url = next
+        .as_i64()
+        .map(&page_url_for)
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    let series: Vec<Value> = (1..=pages.min(9))
+        .map(|p| {
+            if p == page {
+                Value::String(p.to_string())
+            } else {
+                Value::Number(p.into())
+            }
+        })
+        .collect();
     json(serde_json::json!({
         "data": items,
         "pagination": {
+            "scaffold_url": scaffold_url,
+            "first_url": page_url_for(1),
+            "prev_url": prev_url,
+            "page_url": page_url_for(page),
+            "next_url": next_url,
+            "last_url": page_url_for(pages),
             "count": total,
             "page": page,
             "items": per,
+            "vars": {
+                "page": page,
+                "items": per,
+                "outset": 0,
+                "size": [1, 4, 4, 1],
+                "page_param": "page",
+                "params": {},
+                "fragment": "",
+                "link_extra": "",
+                "i18n_key": "pagy.item_name",
+                "cycle": false,
+                "count": total,
+                "overflow": "empty_page",
+            },
             "pages": pages,
             "last": pages,
             "in": in_count,
@@ -910,6 +969,7 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
             "to": to,
             "prev": prev,
             "next": next,
+            "series": series,
         }
     }))
 }

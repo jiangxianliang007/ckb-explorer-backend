@@ -430,11 +430,29 @@ pub(crate) async fn display_cells(
         } else {
             let pcos = all_bound(
                 s,
-                "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.type_script_id, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id WHERE co.id = ANY($1)",
+                "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.type_script_id, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.id = ANY($1)",
                 &[int_list(&prev_ids)],
             )
             .await;
             pcos.into_iter().map(|r| (get_str(&r, "id"), r)).collect()
+        };
+        let block_ids: Vec<String> = cis
+            .iter()
+            .map(|r| get_str(r, "block_id"))
+            .filter(|x| !x.is_empty())
+            .collect();
+        let median_ts_map: std::collections::HashMap<String, i64> = if block_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            all_bound(
+                s,
+                "SELECT id, median_timestamp FROM blocks WHERE id = ANY($1)",
+                &[int_list(&block_ids)],
+            )
+            .await
+            .into_iter()
+            .map(|r| (get_str(&r, "id"), i64_or_zero(&r, "median_timestamp")))
+            .collect()
         };
         let ts_ids: Vec<String> = prev_map
             .values()
@@ -449,8 +467,15 @@ pub(crate) async fn display_cells(
                     .get("from_cell_base")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let since_raw = format!("0x{:016x}", get_str(ci, "since").parse::<u64>().unwrap_or(0));
+                let bid = get_str(ci, "block_id");
+                let median_ts = median_ts_map.get(&bid).copied().unwrap_or(0);
+                let since_obj = serde_json::json!({
+                    "raw": since_raw,
+                    "median_timestamp": median_ts,
+                });
                 let prev_id = get_str(ci, "previous_cell_output_id");
-                if let Some(pco) = prev_map.get(&prev_id) {
+                let raw_val = if let Some(pco) = prev_map.get(&prev_id) {
                     let tsid = get_str(pco, "type_script_id");
                     let ts_val = ts_map.get(&tsid).cloned().unwrap_or(Value::Null);
                     let cell_type = pco
@@ -466,20 +491,22 @@ pub(crate) async fn display_cells(
                         "generated_tx_hash": pco.get("tx_hash").cloned().unwrap_or(Value::Null),
                         "cell_index": i64_or_zero(pco, "cell_index"),
                         "cell_type": cell_type,
-                        "tags": pco.get("tags").cloned().unwrap_or_else(|| Value::Array(vec![])),
+                        "since": since_obj,
+                        "tags": Value::Array(vec![]),
                         "type_script": ts_val,
                     })
                 } else {
                     serde_json::json!({
-                        "id": i64_or_zero(ci, "id"),
                         "from_cellbase": from_cb,
                         "capacity": "",
                         "occupied_capacity": "",
                         "address_hash": "",
                         "generated_tx_hash": ci.get("previous_tx_hash").cloned().unwrap_or(Value::Null),
                         "cell_index": i64_or_zero(ci, "previous_index"),
+                        "since": since_obj,
                     })
-                }
+                };
+                hash_value_to_s(raw_val)
             })
             .collect();
         return Value::Array(out);
@@ -487,7 +514,7 @@ pub(crate) async fn display_cells(
 
     let cos = all_bound(
         s,
-        "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.consumed_by_id, co.type_script_id, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC",
+        "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.consumed_by_id, co.type_script_id, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC",
         &[int(txid)],
     )
     .await;
@@ -541,7 +568,7 @@ pub(crate) async fn display_cells(
                 .unwrap_or(Value::String("normal".into()));
             let tsid = get_str(co, "type_script_id");
             let ts_val = ts_map.get(&tsid).cloned().unwrap_or(Value::Null);
-            serde_json::json!({
+            hash_value_to_s(serde_json::json!({
                 "id": i64_or_zero(co, "id"),
                 "capacity": decimal_capacity_str(co, "capacity"),
                 "occupied_capacity": i64_or_zero(co, "occupied_capacity"),
@@ -551,9 +578,9 @@ pub(crate) async fn display_cells(
                 "cell_type": cell_type,
                 "generated_tx_hash": co.get("tx_hash").cloned().unwrap_or(Value::Null),
                 "cell_index": i64_or_zero(co, "cell_index"),
-                "tags": co.get("tags").cloned().unwrap_or_else(|| Value::Array(vec![])),
+                "tags": Value::Array(vec![]),
                 "type_script": ts_val,
-            })
+            }))
         })
         .collect();
     Value::Array(out)
@@ -813,7 +840,7 @@ pub(crate) async fn tx_detail_parts(
     );
     let crows = all_bound(
         s,
-        "SELECT co.tx_hash, co.cell_index, cd.dep_type, ct.name, ct.is_lock_script, ct.is_type_script, ct.hash_type, ct.data_hash, ct.type_hash FROM cell_dependencies cd JOIN cell_outputs co ON co.id = cd.contract_cell_id LEFT JOIN contracts ct ON ct.contract_cell_id = cd.contract_cell_id AND ct.is_primary = true WHERE cd.ckb_transaction_id = $1 ORDER BY cd.id ASC",
+        "SELECT DISTINCT ON (cd.id) co.tx_hash, co.cell_index, cd.dep_type, ct.name, ct.is_lock_script, ct.is_type_script, ct.hash_type, ct.data_hash, ct.type_hash FROM cell_dependencies cd JOIN cell_outputs co ON co.id = cd.contract_cell_id LEFT JOIN contracts ct ON ct.contract_cell_id = cd.contract_cell_id AND ct.is_primary = true WHERE cd.ckb_transaction_id = $1 ORDER BY cd.id ASC, ct.id ASC",
         &[int(txid)],
     )
     .await;
@@ -948,7 +975,8 @@ pub(crate) async fn tx_rgb_flags_pub(s: &AppState, txid: i64) -> (bool, bool, Va
     let is_btc_time = tags.iter().any(|x| x == "btc_time");
     let step = ann
         .as_ref()
-        .and_then(|a| a.get("transfer_step").cloned())
+        .and_then(|a| a.get("transfer_step"))
+        .map(|v| enum_name("transfer_step", v).unwrap_or_else(|| v.clone()))
         .unwrap_or(Value::Null);
     if !is_rgb && !is_btc_time {
         return (false, false, Value::Null, step);
@@ -1112,6 +1140,69 @@ async fn block_txs(
         Err(r) => r,
     }
 }
+/// Single-pass live cell stats + cached account_books tx count for `/api/v1/addresses/:id`
+/// (mirrors Ruby PR #2966 `Address#live_cell_stats` + `Address#current_ckb_transactions_count`).
+async fn enrich_address_live_stats(s: &AppState, r: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = r.clone();
+    let aid: i64 = get_str(r, "id").parse().unwrap_or(-1);
+    if aid < 0 {
+        return out;
+    }
+    let updated_ts = epoch_secs(r, "updated_at");
+    let cell_key = format!("address_live_cell_stats:{aid}:{updated_ts}");
+    let tx_key = format!("address_tx_count:{aid}:{updated_ts}");
+
+    let (live_cached, tx_cached) = tokio::join!(s.cache_get(&cell_key), s.cache_get(&tx_key));
+
+    let (live_cnt, balance, occupied) = if let Some(raw) = live_cached {
+        serde_json::from_str::<(i64, String, String)>(&raw).unwrap_or((0, "0".into(), "0".into()))
+    } else if let Some(row) = one_bound(
+        s,
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(capacity), 0)::bigint::text AS bal, COALESCE(SUM(CASE WHEN type_hash IS NOT NULL OR data_hash IS NOT NULL THEN capacity ELSE 0 END), 0)::bigint::text AS occ FROM cell_outputs_live WHERE address_id = $1",
+        &[int(aid)],
+    )
+    .await
+    {
+        let vals = (
+            i64_or_zero(&row, "cnt"),
+            get_str(&row, "bal"),
+            get_str(&row, "occ"),
+        );
+        if let Ok(ser) = serde_json::to_string(&vals) {
+            s.cache_put(&cell_key, &ser, 10).await;
+        }
+        vals
+    } else {
+        (
+            i64_or_zero(r, "live_cells_count"),
+            get_str(r, "balance"),
+            get_str(r, "balance_occupied"),
+        )
+    };
+
+    let tx_cnt = if let Some(raw) = tx_cached {
+        raw.parse::<i64>().unwrap_or(0)
+    } else {
+        let c = count_bound(
+            s,
+            "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
+            &[int(aid)],
+        )
+        .await;
+        s.cache_put(&tx_key, &c.to_string(), 15).await;
+        c
+    };
+
+    out.insert("live_cells_count".into(), Value::String(live_cnt.to_string()));
+    out.insert("balance".into(), Value::String(balance));
+    out.insert("balance_occupied".into(), Value::String(occupied));
+    out.insert(
+        "ckb_transactions_count".into(),
+        Value::String(tx_cnt.to_string()),
+    );
+    out
+}
+
 async fn address_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let is_lock_hash = id.starts_with("0x") && id.len() == 66;
     let is_ckb_addr = id.starts_with("ckb1") || id.starts_with("ckt1");
@@ -1137,11 +1228,11 @@ async fn address_show(State(s): State<AppState>, Path(id): Path<String>) -> Resp
             }
             let mut items = Vec::with_capacity(rows.len());
             for r in &rows {
-                let (udt_accounts, is_special, special_address, btc_hash, lock_script) =
-                    address_extras(&s, r).await;
+                let (enriched, (udt_accounts, is_special, special_address, btc_hash, lock_script)) =
+                    tokio::join!(enrich_address_live_stats(&s, r), address_extras(&s, r));
                 let query_addr = if is_ckb_addr { Some(id.as_str()) } else { None };
                 let attrs = address_attrs(
-                    r,
+                    &enriched,
                     query_addr,
                     udt_accounts,
                     is_special,
@@ -1753,19 +1844,73 @@ fn estimated_epoch_time_str(tip: &Map<String, Value>, hash_rate_raw: &str) -> Va
     Value::String(trim_decimal_str(&truncated.to_string()))
 }
 
+#[derive(serde::Serialize)]
+struct OrderedFastJsonApi<A: serde::Serialize> {
+    data: OrderedFastJsonApiData<A>,
+}
+
+#[derive(serde::Serialize)]
+struct OrderedFastJsonApiData<A: serde::Serialize> {
+    id: Value,
+    #[serde(rename = "type")]
+    typ: &'static str,
+    attributes: A,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relationships: Option<Map<String, Value>>,
+}
+
+#[derive(serde::Serialize)]
+struct OrderedEpochInfo {
+    epoch_number: String,
+    epoch_length: String,
+    index: String,
+}
+
+#[derive(serde::Serialize)]
+struct OrderedIndexStatisticAttrs {
+    epoch_info: OrderedEpochInfo,
+    tip_block_number: String,
+    average_block_time: Value,
+    current_epoch_difficulty: String,
+    hash_rate: Value,
+    estimated_epoch_time: Value,
+    transactions_last_24hrs: String,
+    transactions_count_per_minute: String,
+    reorg_started_at: Value,
+}
+
+struct OrderedStatShowAttrs {
+    key: String,
+    value: Value,
+    created_at_unixtimestamp: String,
+}
+
+impl serde::Serialize for OrderedStatShowAttrs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(&self.key, &self.value)?;
+        map.serialize_entry("created_at_unixtimestamp", &self.created_at_unixtimestamp)?;
+        map.end()
+    }
+}
+
 async fn statistics_index(State(s): State<AppState>) -> Response {
     let (row_opt, tip) = tokio::join!(
-        one_sql(&s, "SELECT * FROM statistic_infos ORDER BY id DESC LIMIT 1"),
+        one_sql(
+            &s,
+            "SELECT id, average_block_time, hash_rate, transactions_last_24hrs, transactions_count_per_minute, updated_at FROM statistic_infos ORDER BY id ASC LIMIT 1"
+        ),
         tip_block_for_stats(&s),
     );
     let row = row_opt.unwrap_or_default();
     let tip_num = get_i64(&tip, "number");
     let start_num = get_i64(&tip, "start_number");
-    let epoch_info = serde_json::json!({
-        "epoch_number": get_str(&tip, "epoch"),
-        "epoch_length": get_str(&tip, "length"),
-        "index": (tip_num - start_num).max(0).to_string(),
-    });
+    let epoch_info = OrderedEpochInfo {
+        epoch_number: get_str(&tip, "epoch"),
+        epoch_length: get_str(&tip, "length"),
+        index: (tip_num - start_num).max(0).to_string(),
+    };
     let avg_block_time = match row.get("average_block_time") {
         Some(Value::String(st)) => Value::String(st.clone()),
         Some(Value::Number(n)) => Value::String(n.to_string()),
@@ -1782,27 +1927,29 @@ async fn statistics_index(State(s): State<AppState>) -> Response {
     } else {
         estimated_epoch_time_str(&tip, &hash_rate_raw)
     };
-    let a = serde_json::json!({
-        "epoch_info": epoch_info,
-        "tip_block_number": tip_num.to_string(),
-        "average_block_time": avg_block_time,
-        "current_epoch_difficulty": get_str(&tip, "difficulty"),
-        "hash_rate": hash_rate_val,
-        "estimated_epoch_time": est_epoch_time,
-        "transactions_last_24hrs": crate::http::get_str(&row, "transactions_last_24hrs"),
-        "transactions_count_per_minute": crate::http::get_str(&row, "transactions_count_per_minute"),
-        "reorg_started_at": Value::Null,
-    });
-    let body = serde_json::json!({
-        "data": {
-            "id": row_id(&row),
-            "type": "index_statistic",
-            "attributes": a,
-            "relationships": {},
-        }
-    });
+    let payload = OrderedFastJsonApi {
+        data: OrderedFastJsonApiData {
+            id: row_id(&row),
+            typ: "index_statistic",
+            attributes: OrderedIndexStatisticAttrs {
+                epoch_info,
+                tip_block_number: tip_num.to_string(),
+                average_block_time: avg_block_time,
+                current_epoch_difficulty: get_str(&tip, "difficulty"),
+                hash_rate: hash_rate_val,
+                estimated_epoch_time: est_epoch_time,
+                transactions_last_24hrs: crate::http::get_str(&row, "transactions_last_24hrs"),
+                transactions_count_per_minute: crate::http::get_str(
+                    &row,
+                    "transactions_count_per_minute",
+                ),
+                reorg_started_at: Value::Null,
+            },
+            relationships: Some(Map::new()),
+        },
+    };
     with_cache_control(
-        json(body),
+        json_serialize(&payload),
         "max-age=15, public, must-revalidate, stale-while-revalidate=5",
     )
 }
@@ -1816,11 +1963,13 @@ async fn statistics_show(State(s): State<AppState>, Path(id): Path<String>) -> R
         );
     }
     let (row_opt, tip) = tokio::join!(
-        one_sql(&s, "SELECT * FROM statistic_infos ORDER BY id DESC LIMIT 1"),
+        one_sql(
+            &s,
+            "SELECT id, average_block_time, hash_rate, address_balance_ranking, miner_ranking, blockchain_info, updated_at FROM statistic_infos ORDER BY id ASC LIMIT 1"
+        ),
         tip_block_for_stats(&s),
     );
     let row = row_opt.unwrap_or_default();
-    let mut a = Map::new();
     let v = match id.as_str() {
         "tip_block_number" => Value::Number(get_i64(&tip, "number").into()),
         "current_epoch_difficulty" => {
@@ -1850,12 +1999,19 @@ async fn statistics_show(State(s): State<AppState>, Path(id): Path<String>) -> R
             .unwrap_or(Value::Null),
         _ => row.get(id.as_str()).cloned().unwrap_or(Value::Null),
     };
-    a.insert(id.clone(), v);
-    a.insert(
-        "created_at_unixtimestamp".into(),
-        Value::String(epoch_secs(&row, "updated_at")),
-    );
-    json(v1_data(&row_id(&row), "statistic", Value::Object(a)))
+    let payload = OrderedFastJsonApi {
+        data: OrderedFastJsonApiData {
+            id: row_id(&row),
+            typ: "statistic",
+            attributes: OrderedStatShowAttrs {
+                key: id,
+                value: v,
+                created_at_unixtimestamp: epoch_secs(&row, "updated_at"),
+            },
+            relationships: None,
+        },
+    };
+    json_serialize(&payload)
 }
 async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let to = q.get("to").cloned().unwrap_or_default();
@@ -2605,7 +2761,7 @@ async fn udt_csv_generic(s: AppState, id: String, filename: &str) -> Response {
     for r in &rows {
         let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
         let amt = one_bound(&s, "SELECT COALESCE(sum(co.udt_amount),0) AS s FROM cell_outputs co WHERE co.ckb_transaction_id = $1", &[int(txid)]).await.map(|x| get_str(&x, "s")).unwrap_or_else(|| "0".into());
-        let from_addr = one_bound(&s, "SELECT encode(a.address_hash,'hex') AS h FROM cell_inputs ci JOIN cell_outputs co ON co.id = ci.previous_cell_output_id JOIN addresses a ON a.id = co.address_id WHERE ci.ckb_transaction_id = $1 ORDER BY ci.id ASC LIMIT 1", &[int(txid)]).await
+        let from_addr = one_bound(&s, "SELECT encode(a.address_hash,'hex') AS h FROM cell_inputs ci JOIN cell_outputs co ON co.id = ci.previous_cell_output_id JOIN addresses a ON a.id = co.address_id::bigint WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC LIMIT 1", &[int(txid)]).await
             .map(|x| String::from_utf8_lossy(&hex::decode(get_str(&x, "h")).unwrap_or_default()).to_string()).unwrap_or_default();
         let mut row = vec![
             get_str(r, "tx_hash"),
@@ -2659,7 +2815,7 @@ async fn xudt_snapshot(State(s): State<AppState>, Query(q): Query<Q>) -> Respons
     .map(|r| get_str(&r, "id"))
     .unwrap_or_default();
     let bts: i64 = get_str(&block, "timestamp").parse().unwrap_or(0);
-    let rows = all_bound(&s, "SELECT a.address_hash, SUM(co.udt_amount) AS amt FROM cell_outputs co JOIN addresses a ON a.id = co.address_id WHERE co.type_script_id = $1 AND co.block_timestamp <= $2 AND (co.consumed_block_timestamp IS NULL OR co.consumed_block_timestamp > $2) GROUP BY a.address_hash HAVING COALESCE(SUM(co.udt_amount),0) <> 0", &[int(ts_id.parse().unwrap_or(-1)), int(bts)]).await;
+    let rows = all_bound(&s, "SELECT a.address_hash, SUM(co.udt_amount) AS amt FROM cell_outputs co JOIN addresses a ON a.id = co.address_id::bigint WHERE co.type_script_id = $1 AND co.block_timestamp <= $2 AND (co.consumed_block_timestamp IS NULL OR co.consumed_block_timestamp > $2) GROUP BY a.address_hash HAVING COALESCE(SUM(co.udt_amount),0) <> 0", &[int(ts_id.parse().unwrap_or(-1)), int(bts)]).await;
     let symbol = get_str(&udt, "symbol");
     let date = date_utc_ms(bts);
     let bnum = get_str(&block, "number");
@@ -2749,7 +2905,7 @@ async fn udt_verification_update(
     json(Value::String("ok".into()))
 }
 async fn contract_txs_csv(State(s): State<AppState>) -> Response {
-    let rows = all(&s, "SELECT t.tx_hash, a.address_hash, t.block_number, t.block_timestamp, de.event_type, de.value, t.transaction_fee FROM dao_events de JOIN ckb_transactions t ON t.id = de.ckb_transaction_id JOIN addresses a ON a.id = de.address_id ORDER BY t.block_timestamp DESC LIMIT 50000").await;
+    let rows = all(&s, "SELECT t.tx_hash, a.address_hash, t.block_number, t.block_timestamp, de.event_type, de.value, t.transaction_fee FROM dao_events de JOIN ckb_transactions t ON t.id = de.ckb_transaction_id JOIN addresses a ON a.id = de.address_id::bigint ORDER BY t.block_timestamp DESC LIMIT 50000").await;
     csv_response(
         "contract_transactions.csv",
         &[

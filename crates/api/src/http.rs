@@ -31,6 +31,15 @@ pub fn json(v: Value) -> Response {
     );
     resp
 }
+pub fn json_serialize<T: serde::Serialize>(v: &T) -> Response {
+    let body = serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
+    );
+    resp
+}
 pub fn json_status(status: StatusCode, v: Value) -> Response {
     let mut resp = (status, Json(v)).into_response();
     resp.headers_mut().insert(

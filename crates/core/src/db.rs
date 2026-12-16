@@ -135,9 +135,15 @@ pub fn row_to_map(row: &sqlx::postgres::PgRow) -> Map<String, Value> {
                     _ => Value::Null,
                 },
             }
-        } else if tn == "INT4" || tn == "INT2" {
+        } else if tn == "INT4" {
             match row.try_get::<Option<i32>, _>(name) {
                 Ok(Some(x)) => Value::Number(x.into()),
+                Ok(None) => Value::Null,
+                Err(_) => Value::Null,
+            }
+        } else if tn == "INT2" {
+            match row.try_get::<Option<i16>, _>(name) {
+                Ok(Some(x)) => Value::Number((x as i32).into()),
                 Ok(None) => Value::Null,
                 Err(_) => Value::Null,
             }

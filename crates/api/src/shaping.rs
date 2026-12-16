@@ -393,6 +393,8 @@ pub fn enum_name(col: &str, v: &Value) -> Option<Value> {
         "tx_status" => ["pending", "proposed", "committed", "rejected"].get(n as usize),
         "reward_status" => ["pending", "issued"].get(n as usize),
         "received_tx_fee_status" => ["pending", "calculated"].get(n as usize),
+        "transfer_step" => ["isomorphic", "unlock"].get(n as usize),
+        "leap_direction" => ["in", "withinBTC", "leapoutBTC"].get(n as usize),
         _ => None,
     }?;
     Some(Value::String((*name).to_string()))
@@ -461,7 +463,78 @@ pub fn tx_list_attrs(
     })
 }
 
+/// Mirror Rails `CkbUtils.hash_value_to_s`: preserve booleans and arrays,
+/// recurse into objects, and stringify numbers and nulls (`nil.to_s == ""`).
+pub fn hash_value_to_s(v: Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .map(|(k, val)| {
+                    let mapped = match val {
+                        Value::Bool(b) => Value::Bool(b),
+                        Value::Array(arr) => Value::Array(arr),
+                        Value::Object(_) => hash_value_to_s(val),
+                        Value::String(s) => Value::String(s),
+                        Value::Number(n) => Value::String(n.to_string()),
+                        Value::Null => Value::String(String::new()),
+                    };
+                    (k, mapped)
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 pub fn _unused(_m: &Map<String, Value>) {
     let _ = get_i64(_m, "id");
     let _ = str_map(_m.clone(), &[]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hash_value_to_s_mirrors_rails_ckb_utils() {
+        let out = hash_value_to_s(json!({
+            "id": 42,
+            "from_cellbase": false,
+            "capacity": "10000000000",
+            "occupied_capacity": 6100000000_i64,
+            "consumed_tx_hash": null,
+            "tags": ["xudt"],
+            "since": { "raw": "0x0000000000000000", "median_timestamp": 1700000000000_i64 },
+        }));
+        assert_eq!(out["id"], json!("42"));
+        assert_eq!(out["from_cellbase"], json!(false));
+        assert_eq!(out["capacity"], json!("10000000000"));
+        assert_eq!(out["occupied_capacity"], json!("6100000000"));
+        assert_eq!(out["consumed_tx_hash"], json!(""));
+        assert_eq!(out["tags"], json!(["xudt"]));
+        assert_eq!(
+            out["since"],
+            json!({ "raw": "0x0000000000000000", "median_timestamp": "1700000000000" })
+        );
+    }
+
+    #[test]
+    fn enum_name_maps_rgbpp_and_cell_status() {
+        assert_eq!(
+            enum_name("transfer_step", &json!(0)),
+            Some(json!("isomorphic"))
+        );
+        assert_eq!(
+            enum_name("transfer_step", &json!(1)),
+            Some(json!("unlock"))
+        );
+        assert_eq!(enum_name("leap_direction", &json!(0)), Some(json!("in")));
+        assert_eq!(
+            enum_name("leap_direction", &json!(2)),
+            Some(json!("leapoutBTC"))
+        );
+        assert_eq!(enum_name("status", &json!(0)), Some(json!("live")));
+        assert_eq!(enum_name("status", &json!(1)), Some(json!("dead")));
+    }
 }

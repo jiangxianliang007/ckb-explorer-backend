@@ -179,8 +179,38 @@ async fn duplicate_slashes_and_etag_304_and_statistics_defaults() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    let raw = body_text(r).await;
+    // Exact key order matching Rails FastJsonapi StatisticSerializer so cross-stack MD5 ETags align.
+    assert_eq!(
+        raw,
+        r#"{"data":{"id":null,"type":"statistic","attributes":{"tip_block_number":0,"created_at_unixtimestamp":"0"}}}"#
+    );
+
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/statistics"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let raw_idx = body_text(r).await;
+    assert_eq!(
+        raw_idx,
+        r#"{"data":{"id":null,"type":"index_statistic","attributes":{"epoch_info":{"epoch_number":"","epoch_length":"","index":"0"},"tip_block_number":"0","average_block_time":null,"current_epoch_difficulty":"","hash_rate":null,"estimated_epoch_time":null,"transactions_last_24hrs":"","transactions_count_per_minute":"","reorg_started_at":null},"relationships":{}}}"#
+    );
+
+    // Pagy 5.10.1 pagination fields on /api/v2/nft/items
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/nft/items?page=1&limit=10"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
     let v = body_json(r).await;
-    assert!(v["data"]["attributes"]["tip_block_number"].is_number());
+    assert!(v["pagination"]["scaffold_url"]
+        .as_str()
+        .unwrap()
+        .contains("page=__pagy_page__"));
+    assert_eq!(v["pagination"]["vars"]["page_param"], "page");
+    assert_eq!(v["pagination"]["vars"]["overflow"], "empty_page");
+    assert!(v["pagination"]["series"].is_array());
 }
 #[tokio::test]
 async fn v1_validation_errors() {
