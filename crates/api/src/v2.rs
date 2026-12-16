@@ -1306,17 +1306,203 @@ async fn tx_details(State(s): State<AppState>, Path(id): Path<String>) -> Respon
     )
 }
 async fn tx_raw(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    const CC: &str = "max-age=86400, public";
     let Some(tx) = find_tx_row(&s, &id).await else {
         return notfound();
     };
-    // to_raw: assemble from stored cells (approximates node raw tx shape)
-    let mut v = generic_v2(&tx);
-    if let Value::Object(ref mut m) = v {
-        m.remove("id");
-        m.remove("created_at");
-        m.remove("updated_at");
+    let tx_hash = get_str(&tx, "tx_hash");
+    let cache_key = format!("rust:v2:tx_raw:{tx_hash}");
+    if let Some(cached) = s.cache_get(&cache_key).await {
+        if let Ok(v) = serde_json::from_str::<Value>(&cached) {
+            return with_cache_control(json(v), CC);
+        }
     }
-    with_cache_control(json(v), "max-age=86400, public")
+
+    let txid_i: i64 = get_str(&tx, "id").parse().unwrap_or(-1);
+    let p_in = [int(txid_i)];
+    let p_out = [int(txid_i)];
+    let ((wits, cell_deps, header_deps), in_rows, out_rows) = tokio::join!(
+        crate::v1::tx_detail_parts(&s, &tx),
+        all_bound(
+            &s,
+            "SELECT ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.since, co.tx_hash, co.cell_index AS prev_co_cell_index \
+             FROM cell_inputs ci \
+             LEFT JOIN cell_outputs co ON co.id = ci.previous_cell_output_id \
+             WHERE ci.ckb_transaction_id = $1 \
+             ORDER BY ci.\"index\" ASC, ci.id ASC",
+            &p_in,
+        ),
+        all_bound(
+            &s,
+            "SELECT id, capacity, lock_script_id, type_script_id FROM cell_outputs WHERE ckb_transaction_id = $1 ORDER BY cell_index ASC",
+            &p_out,
+        ),
+    );
+
+    let mut ls_ids: Vec<String> = out_rows
+        .iter()
+        .map(|r| get_str(r, "lock_script_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    ls_ids.sort();
+    ls_ids.dedup();
+    let mut ts_ids: Vec<String> = out_rows
+        .iter()
+        .map(|r| get_str(r, "type_script_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    ts_ids.sort();
+    ts_ids.dedup();
+    let out_ids: Vec<String> = out_rows
+        .iter()
+        .map(|r| get_str(r, "id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+
+    let (ls_map, ts_map, cd_map) = tokio::join!(
+        async {
+            if ls_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    &s,
+                    "SELECT id, code_hash, hash_type, args FROM lock_scripts WHERE id = ANY($1)",
+                    &[int_list(&ls_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "id"), r))
+                .collect()
+            }
+        },
+        async {
+            if ts_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    &s,
+                    "SELECT id, code_hash, hash_type, args FROM type_scripts WHERE id = ANY($1)",
+                    &[int_list(&ts_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "id"), r))
+                .collect()
+            }
+        },
+        async {
+            if out_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    &s,
+                    "SELECT cell_output_id, data FROM cell_data WHERE cell_output_id = ANY($1)",
+                    &[int_list(&out_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "cell_output_id"), get_str(&r, "data")))
+                .collect()
+            }
+        },
+    );
+
+    let parse_u128 = |s: &str| -> u128 {
+        s.split('.').next().unwrap_or("0").parse::<u128>().unwrap_or(0)
+    };
+    let script_to_node = |m: &Map<String, Value>| -> Value {
+        serde_json::json!({
+            "args": m.get("args").cloned().unwrap_or(Value::Null),
+            "code_hash": m.get("code_hash").cloned().unwrap_or(Value::Null),
+            "hash_type": m.get("hash_type").cloned().unwrap_or(Value::Null),
+        })
+    };
+
+    let inputs: Vec<Value> = in_rows
+        .iter()
+        .map(|r| {
+            let since_hex = format!("0x{:x}", parse_u128(&get_str(r, "since")));
+            let has_prev = r
+                .get("previous_cell_output_id")
+                .map(|v| !v.is_null())
+                .unwrap_or(false);
+            if has_prev {
+                let idx_hex = if let Some(v) = r.get("previous_index").filter(|v| !v.is_null()) {
+                    let n: u64 = v
+                        .as_i64()
+                        .map(|x| x as u64)
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        .unwrap_or(0);
+                    format!("0x{n:x}")
+                } else {
+                    format!("0x{:x}", get_i64(r, "prev_co_cell_index") as u64)
+                };
+                let prev_txh = {
+                    let h = get_str(r, "previous_tx_hash");
+                    if h.is_empty() {
+                        get_str(r, "tx_hash")
+                    } else {
+                        h
+                    }
+                };
+                serde_json::json!({
+                    "previous_output": {
+                        "index": idx_hex,
+                        "tx_hash": prev_txh,
+                    },
+                    "since": since_hex,
+                })
+            } else {
+                serde_json::json!({
+                    "previous_output": {
+                        "index": "0xffffffff",
+                        "tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+                    },
+                    "since": since_hex,
+                })
+            }
+        })
+        .collect();
+
+    let mut outputs: Vec<Value> = Vec::with_capacity(out_rows.len());
+    let mut outputs_data: Vec<Value> = Vec::with_capacity(out_rows.len());
+    for r in &out_rows {
+        let cap_hex = format!("0x{:x}", parse_u128(&get_str(r, "capacity")));
+        let lock = ls_map
+            .get(&get_str(r, "lock_script_id"))
+            .map(script_to_node)
+            .unwrap_or(Value::Null);
+        let typ = ts_map
+            .get(&get_str(r, "type_script_id"))
+            .map(script_to_node)
+            .unwrap_or(Value::Null);
+        outputs.push(serde_json::json!({
+            "capacity": cap_hex,
+            "lock": lock,
+            "type": typ,
+        }));
+        let oid = get_str(r, "id");
+        let data = cd_map
+            .get(&oid)
+            .filter(|d| !d.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "0x".into());
+        outputs_data.push(Value::String(data));
+    }
+
+    let version_hex = format!("0x{:x}", get_i64(&tx, "version") as u64);
+    let payload = serde_json::json!({
+        "hash": tx_hash,
+        "header_deps": header_deps,
+        "cell_deps": cell_deps,
+        "inputs": inputs,
+        "outputs": outputs,
+        "outputs_data": outputs_data,
+        "version": version_hex,
+        "witnesses": wits,
+    });
+    s.cache_put(&cache_key, &payload.to_string(), 600).await;
+    with_cache_control(json(payload), CC)
 }
 /// Parse OP_RETURN scriptPubKey hex stored in `bitcoin_vouts.data` (Rails stores ASCII hex bytes
 /// in PG bytea, so `row_to_map` yields `"0x36613230..."` whose UTF-8 is `"6a20<64-hex>"`).
@@ -4720,8 +4906,6 @@ pub fn v2_router() -> Router<AppState> {
         .route("/ckb_transactions/{id}/display_inputs", get(disp_in))
         .route("/ckb_transactions/{id}/display_outputs", get(disp_out))
         .route("/ckb_transactions/{id}/rgb_digest", get(tx_rgb_digest))
-        .route("/transactions", get(txs_list))
-        .route("/transactions/{id}", get(tx_show_g))
         .route("/transactions/{id}/raw", get(tx_raw))
         .route("/transactions/{id}/details", get(tx_details))
         .route("/pending_transactions", get(pending_index))
