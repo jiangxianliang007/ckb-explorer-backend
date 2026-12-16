@@ -279,21 +279,11 @@ async fn address_txs(
     .await;
     (rows, total)
 }
-async fn txs_json_typed(
-    s: &AppState,
-    rows: Vec<Map<String, Value>>,
-    typ: &str,
-    meta: Option<Value>,
-) -> Response {
-    let mut items = Vec::new();
-    for r in &rows {
-        let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
-        let (is_rgb, is_btc, rgb_txid, rgb_step) = tx_rgb_flags_pub(s, txid).await;
-        items.push((
-            row_id(r),
-            tx_list_attrs(r, is_rgb, is_btc, rgb_txid, rgb_step),
-        ));
-    }
+fn txs_json_typed(rows: Vec<Map<String, Value>>, typ: &str, meta: Option<Value>) -> Response {
+    let items: Vec<(Value, Value)> = rows
+        .iter()
+        .map(|r| (row_id(r), tx_list_attrs(r)))
+        .collect();
     match meta {
         Some(m) => json(v1_list(items, typ, m)),
         None => json(v1_list_no_meta(items, typ)),
@@ -953,10 +943,43 @@ pub(crate) async fn display_cells_paged(
         return (Value::Array(arr), 1);
     }
 
+fn parse_dao_ar(dao_hex: &str) -> Option<u128> {
+    let raw = hex::decode(dao_hex.strip_prefix("0x").unwrap_or(dao_hex)).ok()?;
+    if raw.len() < 16 {
+        return None;
+    }
+    let ar = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    Some(ar as u128)
+}
+
+fn parse_le_u64_hex(data_hex: &str) -> Option<i64> {
+    let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex)).ok()?;
+    if raw.len() < 8 {
+        return None;
+    }
+    Some(u64::from_le_bytes(raw[0..8].try_into().ok()?) as i64)
+}
+
+fn calc_dao_interest(capacity: i128, occupied: i128, withdraw_dao: &str, deposit_dao: &str) -> i128 {
+    let comp = capacity - occupied;
+    let (Some(w_ar), Some(d_ar)) = (parse_dao_ar(withdraw_dao), parse_dao_ar(deposit_dao)) else {
+        return 0;
+    };
+    if d_ar == 0 || comp <= 0 {
+        return 0;
+    }
+    ((comp as u128) * w_ar / d_ar) as i128 - comp
+}
+
+fn cap_to_i128(co: &Map<String, Value>, k: &str) -> i128 {
+    let s = trim_decimal_str(&get_str(co, k));
+    s.split('.').next().unwrap_or("0").parse().unwrap_or(0)
+}
+
     if want_inputs {
         let (cis, total) = if let Some((per, offset)) = limit_offset {
             let sql = format!(
-                "SELECT ci.id, ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC LIMIT {per} OFFSET {offset}"
+                "SELECT ci.id, ci.\"index\", ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC LIMIT {per} OFFSET {offset}"
             );
             let p1 = [int(txid)];
             let p2 = [int(txid)];
@@ -972,7 +995,7 @@ pub(crate) async fn display_cells_paged(
         } else {
             let rows = all_bound(
                 s,
-                "SELECT ci.id, ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC",
+                "SELECT ci.id, ci.\"index\", ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC",
                 &[int(txid)],
             )
             .await;
@@ -990,7 +1013,7 @@ pub(crate) async fn display_cells_paged(
         } else {
             let pcos = all_bound(
                 s,
-                "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.lock_script_id, co.type_script_id, co.type_hash, co.udt_amount, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.id = ANY($1)",
+                "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.block_id, co.dao, co.lock_script_id, co.type_script_id, co.type_hash, co.udt_amount, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.id = ANY($1)",
                 &[int_list(&prev_ids)],
             )
             .await;
@@ -1002,6 +1025,12 @@ pub(crate) async fn display_cells_paged(
             .filter(|x| !x.is_empty())
             .collect();
         let pco_refs: Vec<&Map<String, Value>> = prev_map.values().collect();
+        let has_dao_withdrawing = pco_refs
+            .iter()
+            .any(|p| cell_type_str(p) == "nervos_dao_withdrawing");
+        let has_dao_deposit = pco_refs
+            .iter()
+            .any(|p| cell_type_str(p) == "nervos_dao_deposit");
         let (median_ts_map, enr) = tokio::join!(
             async {
                 if block_ids.is_empty() {
@@ -1018,8 +1047,164 @@ pub(crate) async fn display_cells_paged(
                     .collect()
                 }
             },
-            fetch_cell_enrichment(s, &pco_refs, false),
+            fetch_cell_enrichment(s, &pco_refs, has_dao_withdrawing),
         );
+        // Compute DAO input compensation/interest attributes only when DAO inputs are present.
+        let mut dao_attrs_by_ci_id: std::collections::HashMap<String, Map<String, Value>> =
+            std::collections::HashMap::new();
+        if has_dao_withdrawing || has_dao_deposit {
+            let tx_outs_by_idx: std::collections::HashMap<i64, Map<String, Value>> =
+                if has_dao_deposit {
+                    all_bound(
+                        s,
+                        "SELECT id, cell_index, capacity, occupied_capacity, block_id, dao FROM cell_outputs WHERE ckb_transaction_id = $1 ORDER BY cell_index ASC",
+                        &[int(txid)],
+                    )
+                    .await
+                    .into_iter()
+                    .map(|r| (i64_or_zero(&r, "cell_index"), r))
+                    .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+            for ci in &cis {
+                let prev_id = get_str(ci, "previous_cell_output_id");
+                let Some(pco) = prev_map.get(&prev_id) else {
+                    continue;
+                };
+                let ct = cell_type_str(pco);
+                if ct == "nervos_dao_withdrawing" {
+                    let cid = get_str(pco, "id");
+                    let Some(data_hex) = enr.cell_data.get(&cid) else {
+                        continue;
+                    };
+                    let Some(start_num) = parse_le_u64_hex(data_hex) else {
+                        continue;
+                    };
+                    let end_bid: i64 = get_str(pco, "block_id").parse().unwrap_or(-1);
+                    let p_start = [int(start_num)];
+                    let p_end = [int(end_bid)];
+                    let (start_blk, end_blk) = tokio::join!(
+                        one_bound(
+                            s,
+                            "SELECT number, timestamp, dao FROM blocks WHERE number = $1 LIMIT 1",
+                            &p_start,
+                        ),
+                        one_bound(
+                            s,
+                            "SELECT number, timestamp, dao FROM blocks WHERE id = $1 LIMIT 1",
+                            &p_end,
+                        ),
+                    );
+                    if let (Some(sb), Some(eb)) = (start_blk, end_blk) {
+                        let w_dao = {
+                            let d = get_str(pco, "dao");
+                            if d.is_empty() {
+                                get_str(&eb, "dao")
+                            } else {
+                                d
+                            }
+                        };
+                        let interest = calc_dao_interest(
+                            cap_to_i128(pco, "capacity"),
+                            cap_to_i128(pco, "occupied_capacity"),
+                            &w_dao,
+                            &get_str(&sb, "dao"),
+                        );
+                        let mut m = Map::new();
+                        m.insert(
+                            "compensation_started_block_number".into(),
+                            Value::String(get_str(&sb, "number")),
+                        );
+                        m.insert(
+                            "compensation_started_timestamp".into(),
+                            Value::String(get_str(&sb, "timestamp")),
+                        );
+                        m.insert(
+                            "compensation_ended_block_number".into(),
+                            Value::String(get_str(&eb, "number")),
+                        );
+                        m.insert(
+                            "compensation_ended_timestamp".into(),
+                            Value::String(get_str(&eb, "timestamp")),
+                        );
+                        m.insert("interest".into(), Value::String(interest.to_string()));
+                        m.insert(
+                            "locked_until_block_number".into(),
+                            Value::String(get_str(tx, "block_number")),
+                        );
+                        m.insert(
+                            "locked_until_block_timestamp".into(),
+                            Value::String(get_str(tx, "block_timestamp")),
+                        );
+                        dao_attrs_by_ci_id.insert(get_str(ci, "id"), m);
+                    }
+                } else if ct == "nervos_dao_deposit" {
+                    let ci_idx = i64_or_zero(ci, "index");
+                    let Some(w_cell) = tx_outs_by_idx.get(&ci_idx) else {
+                        continue;
+                    };
+                    let start_bid: i64 = {
+                        let b = get_str(ci, "block_id");
+                        if b.is_empty() {
+                            get_str(pco, "block_id").parse().unwrap_or(-1)
+                        } else {
+                            b.parse().unwrap_or(-1)
+                        }
+                    };
+                    let end_bid: i64 = get_str(w_cell, "block_id").parse().unwrap_or(-1);
+                    let p_start = [int(start_bid)];
+                    let p_end = [int(end_bid)];
+                    let (start_blk, end_blk) = tokio::join!(
+                        one_bound(
+                            s,
+                            "SELECT number, timestamp, dao FROM blocks WHERE id = $1 LIMIT 1",
+                            &p_start,
+                        ),
+                        one_bound(
+                            s,
+                            "SELECT number, timestamp, dao FROM blocks WHERE id = $1 LIMIT 1",
+                            &p_end,
+                        ),
+                    );
+                    if let (Some(sb), Some(eb)) = (start_blk, end_blk) {
+                        let w_dao = {
+                            let d = get_str(w_cell, "dao");
+                            if d.is_empty() {
+                                get_str(&eb, "dao")
+                            } else {
+                                d
+                            }
+                        };
+                        let interest = calc_dao_interest(
+                            cap_to_i128(w_cell, "capacity"),
+                            cap_to_i128(w_cell, "occupied_capacity"),
+                            &w_dao,
+                            &get_str(&sb, "dao"),
+                        );
+                        let mut m = Map::new();
+                        m.insert(
+                            "compensation_started_block_number".into(),
+                            Value::String(get_str(&sb, "number")),
+                        );
+                        m.insert(
+                            "compensation_started_timestamp".into(),
+                            Value::String(get_str(&sb, "timestamp")),
+                        );
+                        m.insert(
+                            "compensation_ended_block_number".into(),
+                            Value::String(get_str(&eb, "number")),
+                        );
+                        m.insert(
+                            "compensation_ended_timestamp".into(),
+                            Value::String(get_str(&eb, "timestamp")),
+                        );
+                        m.insert("interest".into(), Value::String(interest.to_string()));
+                        dao_attrs_by_ci_id.insert(get_str(ci, "id"), m);
+                    }
+                }
+            }
+        }
         let out: Vec<Value> = cis
             .iter()
             .map(|ci| {
@@ -1065,6 +1250,11 @@ pub(crate) async fn display_cells_paged(
                     });
                     if let Value::Object(ref mut m) = v {
                         merge_display_cell_extras(m, pco, &enr, &s.cfg, false);
+                        if let Some(dao_m) = dao_attrs_by_ci_id.get(&get_str(ci, "id")) {
+                            for (dk, dv) in dao_m {
+                                m.insert(dk.clone(), dv.clone());
+                            }
+                        }
                     }
                     v
                 } else {
@@ -1389,7 +1579,7 @@ async fn tx_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
         )
         .await
         {
-            Ok(rows) => txs_json_typed(&s, rows, "ckb_transaction_list", None).await,
+            Ok(rows) => txs_json_typed(rows, "ckb_transaction_list", None),
             Err(_) => err_empty_404(),
         };
     }
@@ -1428,15 +1618,7 @@ async fn tx_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
         table_record_count(&s, "ckb_transactions"),
     );
     match rows_res {
-        Ok(rows) => {
-            txs_json_typed(
-                &s,
-                rows,
-                "ckb_transaction_list",
-                Some(meta_v1(page, per, total)),
-            )
-            .await
-        }
+        Ok(rows) => txs_json_typed(rows, "ckb_transaction_list", Some(meta_v1(page, per, total))),
         Err(_) => err_empty_404(),
     }
 }
@@ -2571,9 +2753,23 @@ struct OrderedIndexStatisticAttrs {
     reorg_started_at: Value,
 }
 
+enum StatShowValue {
+    Json(Value),
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+impl serde::Serialize for StatShowValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            StatShowValue::Json(v) => v.serialize(serializer),
+            StatShowValue::Raw(raw) => raw.serialize(serializer),
+        }
+    }
+}
+
 struct OrderedStatShowAttrs {
     key: String,
-    value: Value,
+    value: StatShowValue,
     created_at_unixtimestamp: String,
 }
 
@@ -2663,33 +2859,37 @@ async fn statistics_show(State(s): State<AppState>, Path(id): Path<String>) -> R
     );
     let row = row_opt.unwrap_or_default();
     let v = match id.as_str() {
-        "tip_block_number" => Value::Number(get_i64(&tip, "number").into()),
+        "tip_block_number" => StatShowValue::Json(Value::Number(get_i64(&tip, "number").into())),
         "current_epoch_difficulty" => {
             let d = get_str(&tip, "difficulty");
-            d.parse::<i64>()
-                .map(|n| Value::Number(n.into()))
-                .unwrap_or(Value::String(d))
+            StatShowValue::Json(
+                d.parse::<i64>()
+                    .map(|n| Value::Number(n.into()))
+                    .unwrap_or(Value::String(d)),
+            )
         }
-        "flush_cache_info" => Value::Array(vec![]),
+        "flush_cache_info" => StatShowValue::Json(Value::Array(vec![])),
         "hash_rate" => {
             let hr = get_str(&row, "hash_rate");
-            if hr.is_empty() {
+            StatShowValue::Json(if hr.is_empty() {
                 Value::Null
             } else {
                 Value::String(trim_decimal_str(&hr))
-            }
-        }
-        "blockchain_info" => row
-            .get("blockchain_info")
-            .and_then(|x| {
-                if let Value::String(st) = x {
-                    serde_json::from_str(st).ok()
-                } else {
-                    Some(x.clone())
-                }
             })
-            .unwrap_or(Value::Null),
-        _ => row.get(id.as_str()).cloned().unwrap_or(Value::Null),
+        }
+        "blockchain_info" => match row.get("blockchain_info") {
+            Some(Value::String(st)) => {
+                // Preserve exact JSON key order stored in DB so Rack 2.2 SHA-256 ETag matches Rails 304 byte-for-byte.
+                let trimmed = st.trim().to_string();
+                match serde_json::value::RawValue::from_string(trimmed) {
+                    Ok(raw) => StatShowValue::Raw(raw),
+                    Err(_) => StatShowValue::Json(Value::Null),
+                }
+            }
+            Some(other) => StatShowValue::Json(other.clone()),
+            None => StatShowValue::Json(Value::Null),
+        },
+        _ => StatShowValue::Json(row.get(id.as_str()).cloned().unwrap_or(Value::Null)),
     };
     let payload = OrderedFastJsonApi {
         data: OrderedFastJsonApiData {

@@ -450,23 +450,13 @@ pub fn generic_v2(m: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
-pub fn tx_list_attrs(
-    m: &Map<String, Value>,
-    is_rgb: bool,
-    is_btc_time: bool,
-    rgb_txid: Value,
-    rgb_step: Value,
-) -> Value {
+pub fn tx_list_attrs(m: &Map<String, Value>) -> Value {
     serde_json::json!({
         "transaction_hash": m.get("tx_hash").cloned().unwrap_or(Value::Null),
         "block_number": sfield(m, "block_number"),
         "block_timestamp": sfield(m, "block_timestamp"),
         "capacity_involved": sfield(m, "capacity_involved"),
         "live_cell_changes": sfield(m, "live_cell_changes"),
-        "is_rgb_transaction": is_rgb,
-        "is_btc_time_lock": is_btc_time,
-        "rgb_txid": rgb_txid,
-        "rgb_transfer_step": rgb_step,
     })
 }
 

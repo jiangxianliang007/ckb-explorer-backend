@@ -132,7 +132,7 @@ pub fn row_to_map(row: &sqlx::postgres::PgRow) -> Map<String, Value> {
                 Ok(Some(x)) => Value::String(x),
                 Ok(None) => Value::Null,
                 Err(_) => match row.try_get::<Option<bigdecimal::BigDecimal>, _>(name) {
-                    Ok(Some(x)) => Value::String(x.to_string()),
+                    Ok(Some(x)) => Value::String(x.to_plain_string()),
                     _ => Value::Null,
                 },
             }

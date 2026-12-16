@@ -416,6 +416,15 @@ fn token_collection_item(m: &Map<String, Value>) -> Value {
     )
 }
 
+fn type_script_as_json(r: &Map<String, Value>) -> Value {
+    serde_json::json!({
+        "args": r.get("args").cloned().unwrap_or(Value::Null),
+        "code_hash": r.get("code_hash").cloned().unwrap_or(Value::Null),
+        "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
+        "script_hash": r.get("script_hash").cloned().unwrap_or(Value::Null),
+    })
+}
+
 fn i64_val(m: &Map<String, Value>, k: &str) -> Value {
     match m.get(k) {
         Some(Value::Number(n)) => Value::Number(n.clone()),
@@ -450,11 +459,11 @@ async fn token_collection_as_json(s: &AppState, c: &Map<String, Value>) -> Value
             if ts_id > 0 {
                 one_bound(
                     s,
-                    "SELECT * FROM type_scripts WHERE id = $1 LIMIT 1",
+                    "SELECT args, code_hash, hash_type, script_hash FROM type_scripts WHERE id = $1 LIMIT 1",
                     &[int(ts_id)],
                 )
                 .await
-                .map(|r| generic_v2(&r))
+                .map(|r| type_script_as_json(&r))
                 .unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -557,11 +566,11 @@ async fn token_item_as_json(
             if ts_id > 0 {
                 one_bound(
                     s,
-                    "SELECT * FROM type_scripts WHERE id = $1 LIMIT 1",
+                    "SELECT args, code_hash, hash_type, script_hash FROM type_scripts WHERE id = $1 LIMIT 1",
                     &[int(ts_id)],
                 )
                 .await
-                .map(|x| generic_v2(&x))
+                .map(|x| type_script_as_json(&x))
                 .unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -1056,6 +1065,20 @@ async fn nft_holders(
     }
 }
 async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    nft_items_index_impl(&s, &q, None).await
+}
+async fn coll_items_index(
+    State(s): State<AppState>,
+    Path(cid): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    nft_items_index_impl(&s, &q, Some(&cid)).await
+}
+async fn nft_items_index_impl(
+    s: &AppState,
+    q: &Q,
+    path_coll_id: Option<&str>,
+) -> Response {
     let page: i64 = q
         .get("page")
         .and_then(|v| v.parse().ok())
@@ -1073,7 +1096,7 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
     let mut next_idx = 1usize;
 
     if let Some(owner) = q.get("owner").filter(|v| !v.is_empty()) {
-        match crate::v1::find_address(&s, owner).await {
+        match crate::v1::find_address(s, owner).await {
             Ok(a) => {
                 let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
                 conds.push(format!("ti.owner_id = ${next_idx}"));
@@ -1090,18 +1113,13 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
             }
         }
     }
-    if let Some(cid_raw) = q.get("collection_id").filter(|v| !v.is_empty()) {
-        let cid_opt = if let Ok(n) = cid_raw.parse::<i64>() {
-            Some(n)
-        } else {
-            one_bound(
-                &s,
-                "SELECT id FROM token_collections WHERE sn = $1 LIMIT 1",
-                &[txt(cid_raw)],
-            )
+    let coll_raw = path_coll_id
+        .map(String::from)
+        .or_else(|| q.get("collection_id").filter(|v| !v.is_empty()).cloned());
+    if let Some(cid_raw) = coll_raw {
+        let cid_opt = find_token_collection(s, &cid_raw)
             .await
-            .and_then(|r| get_str(&r, "id").parse::<i64>().ok())
-        };
+            .and_then(|r| get_str(&r, "id").parse::<i64>().ok());
         if let Some(cid) = cid_opt {
             conds.push(format!("ti.collection_id = ${next_idx}"));
             params.push(int(cid));
@@ -1133,13 +1151,17 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
         "SELECT count(*) AS c FROM token_items ti JOIN token_collections tc ON tc.id = ti.collection_id WHERE {where_sql}"
     );
     let (rows, total) = tokio::join!(
-        all_bound(&s, &list_sql, &params),
-        count_bound(&s, &cnt_sql, &params),
+        all_bound(s, &list_sql, &params),
+        count_bound(s, &cnt_sql, &params),
     );
     let mut items = Vec::with_capacity(rows.len());
     for r in &rows {
-        items.push(token_item_item(&s, r).await);
+        items.push(token_item_item(s, r).await);
     }
+    let base_path = match path_coll_id {
+        Some(cid) => format!("/api/v2/nft/collections/{cid}/items"),
+        None => "/api/v2/nft/items".to_string(),
+    };
     let pages = if total == 0 {
         1
     } else {
@@ -1166,7 +1188,7 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
             .collect();
         parts.sort();
         parts.push(format!("page={p}"));
-        format!("/api/v2/nft/items?{}", parts.join("&"))
+        format!("{base_path}?{}", parts.join("&"))
     };
     let scaffold_url = {
         let mut parts: Vec<String> = q
@@ -1176,7 +1198,7 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
             .collect();
         parts.sort();
         parts.push("page=__pagy_page__".to_string());
-        format!("/api/v2/nft/items?{}", parts.join("&"))
+        format!("{base_path}?{}", parts.join("&"))
     };
     let empty_page_url = {
         let mut parts: Vec<String> = q
@@ -1186,7 +1208,7 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
             .collect();
         parts.sort();
         parts.push("page=".to_string());
-        format!("/api/v2/nft/items?{}", parts.join("&"))
+        format!("{base_path}?{}", parts.join("&"))
     };
     let prev_url = prev
         .as_i64()
@@ -1385,6 +1407,26 @@ fn pagy_object_json(q: &Q, total: i64, page: i64, per: i64) -> Value {
             "cycle": false,
             "count": total,
             "overflow": "empty_page",
+            "metadata": [
+                "scaffold_url",
+                "first_url",
+                "prev_url",
+                "page_url",
+                "next_url",
+                "last_url",
+                "count",
+                "page",
+                "items",
+                "vars",
+                "pages",
+                "last",
+                "in",
+                "from",
+                "to",
+                "prev",
+                "next",
+                "series",
+            ],
         },
         "outset": 0,
         "last": pages,
@@ -1396,6 +1438,7 @@ fn pagy_object_json(q: &Q, total: i64, page: i64, per: i64) -> Value {
         "in": in_count,
         "prev": prev,
         "next": next,
+        "overflow": page > pages,
     })
 }
 
@@ -3176,7 +3219,7 @@ pub fn v2_router() -> Router<AppState> {
         .route("/nft/collections/{id}/holders", get(nft_holders))
         .route(
             "/nft/collections/{collection_id}/items",
-            get(nft_items_index),
+            get(coll_items_index),
         )
         .route(
             "/nft/collections/{collection_id}/items/{id}",

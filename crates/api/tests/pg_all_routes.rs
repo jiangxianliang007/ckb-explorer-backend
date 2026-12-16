@@ -876,9 +876,26 @@ async fn all_routes_against_seeded_pg() {
         }
     }
     {
+        // CkbTransactionListSerializer emits only the 5 list fields (no RGB flags).
         let (_s, body) = status_and_text(
             &app,
             v1("GET", "/api/v1/transactions?page=1&page_size=10", None),
+        )
+        .await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        if v["data"][0]["attributes"].get("is_rgb_transaction").is_some() {
+            failures.borrow_mut().push(format!(
+                "v1 tx list should not include is_rgb_transaction: {body}"
+            ));
+        }
+        // CkbTransactionsSerializer (block_transactions) includes is_rgb_transaction & is_btc_time_lock.
+        let (_s, body) = status_and_text(
+            &app,
+            v1(
+                "GET",
+                &format!("/api/v1/block_transactions/{BLOCK_HASH}?page=1&page_size=10"),
+                None,
+            ),
         )
         .await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
@@ -891,7 +908,7 @@ async fn all_routes_against_seeded_pg() {
             .unwrap_or(false);
         if !any_rgb {
             failures.borrow_mut().push(format!(
-                "v1 tx list missing is_rgb_transaction=true item: {body}"
+                "v1 block_transactions missing is_rgb_transaction=true item: {body}"
             ));
         }
         let any_btc = v["data"]
@@ -903,7 +920,7 @@ async fn all_routes_against_seeded_pg() {
             .unwrap_or(false);
         if !any_btc {
             failures.borrow_mut().push(format!(
-                "v1 tx list missing is_btc_time_lock=true item: {body}"
+                "v1 block_transactions missing is_btc_time_lock=true item: {body}"
             ));
         }
     }
