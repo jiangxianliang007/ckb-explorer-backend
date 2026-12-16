@@ -992,7 +992,7 @@ fn build_omiga_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment)
     }
 }
 
-fn parse_m_nft_issuer_name(data_hex: &str) -> String {
+pub(crate) fn parse_m_nft_issuer_name(data_hex: &str) -> String {
     let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex)).unwrap_or_default();
     if raw.len() <= 11 {
         return String::new();
@@ -1004,7 +1004,7 @@ fn parse_m_nft_issuer_name(data_hex: &str) -> String {
         .unwrap_or_default()
 }
 
-fn parse_m_nft_class_data(data_hex: &str) -> (String, u32) {
+pub(crate) fn parse_m_nft_class_data(data_hex: &str) -> (String, u32) {
     let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex)).unwrap_or_default();
     if raw.len() < 12 {
         return (String::new(), 0);

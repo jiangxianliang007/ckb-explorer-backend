@@ -713,44 +713,592 @@ async fn token_transfer_item(s: &AppState, r: &Map<String, Value>) -> Value {
     })
 }
 
+fn parse_spore_cluster_name(data_hex: &str) -> Option<String> {
+    let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex)).ok()?;
+    if raw.len() < 12 {
+        return None;
+    }
+    let name_off = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    let desc_off = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    if name_off + 4 > desc_off || desc_off > raw.len() {
+        return None;
+    }
+    let mut name = String::from_utf8_lossy(&raw[name_off + 4..desc_off]).replace('\0', "");
+    if name.chars().count() > 100 {
+        let truncated: String = name.chars().take(97).collect();
+        name = format!("{truncated}...");
+    }
+    Some(name)
+}
+
+/// Mirror Rails `CellDataComparator#combine_transfers` across all 5 cell categories
+/// (`normal`, UDT, `cota_regular`, normal NFTs, and DAO), preserving exact Ruby Hash
+/// insertion order per address and within each address's transfer list.
+async fn combine_transfers(
+    s: &AppState,
+    txid_i: i64,
+    in_cells: &[Map<String, Value>],
+    out_cells: &[Map<String, Value>],
+) -> Vec<(String, Vec<Value>)> {
+    let cell_type_of = |c: &Map<String, Value>| -> String {
+        enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "normal".into())
+    };
+
+    let mut udt_ths: Vec<String> = Vec::new();
+    let mut has_cota = false;
+    let mut token_item_ths: Vec<String> = Vec::new();
+    let mut data_cell_ids: Vec<String> = Vec::new();
+    let mut nrc_factory_ts_ids: Vec<String> = Vec::new();
+
+    for c in in_cells.iter().chain(out_cells.iter()) {
+        let ct = cell_type_of(c);
+        match ct.as_str() {
+            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible" => {
+                let th = get_str(c, "type_hash");
+                if !th.is_empty() {
+                    udt_ths.push(th);
+                }
+            }
+            "cota_regular" => {
+                has_cota = true;
+            }
+            "m_nft_token" | "nrc_721_token" | "spore_cell" | "did_cell" => {
+                let th = get_str(c, "type_hash");
+                if !th.is_empty() {
+                    token_item_ths.push(th);
+                }
+            }
+            "m_nft_issuer" | "m_nft_class" | "spore_cluster" => {
+                let cid = get_str(c, "id");
+                if !cid.is_empty() {
+                    data_cell_ids.push(cid);
+                }
+            }
+            "nrc_721_factory" => {
+                let tsid = get_str(c, "type_script_id");
+                if !tsid.is_empty() {
+                    nrc_factory_ts_ids.push(tsid);
+                }
+            }
+            _ => {}
+        }
+    }
+    udt_ths.sort();
+    udt_ths.dedup();
+    token_item_ths.sort();
+    token_item_ths.dedup();
+    data_cell_ids.sort();
+    data_cell_ids.dedup();
+    nrc_factory_ts_ids.sort();
+    nrc_factory_ts_ids.dedup();
+
+    let (udt_meta, cota_transfers, token_item_meta, cell_data_map, nrc_factory_ts_map) = tokio::join!(
+        async {
+            if udt_ths.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT type_hash, symbol, decimal FROM udts WHERE type_hash = ANY($1) AND published = true",
+                    &[text_list(&udt_ths)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "type_hash"), r))
+                .collect()
+            }
+        },
+        async {
+            if !has_cota {
+                Vec::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT tt.from_id, tt.to_id, ti.token_id, tc.name AS coll_name \
+                     FROM token_transfers tt \
+                     JOIN token_items ti ON ti.id = tt.item_id \
+                     JOIN token_collections tc ON tc.id = ti.collection_id \
+                     WHERE tt.transaction_id = $1 \
+                     ORDER BY tt.id ASC",
+                    &[int(txid_i)],
+                )
+                .await
+            }
+        },
+        async {
+            if token_item_ths.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT DISTINCT ON (ts.script_hash) ts.script_hash, ti.token_id, tc.name AS coll_name \
+                     FROM token_items ti \
+                     JOIN type_scripts ts ON ts.id = ti.type_script_id \
+                     LEFT JOIN token_collections tc ON tc.id = ti.collection_id \
+                     WHERE ts.script_hash = ANY($1) \
+                     ORDER BY ts.script_hash, ti.id ASC",
+                    &[text_list(&token_item_ths)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "script_hash"), r))
+                .collect()
+            }
+        },
+        async {
+            if data_cell_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT cell_output_id, data FROM cell_data WHERE cell_output_id = ANY($1)",
+                    &[int_list(&data_cell_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "cell_output_id"), get_str(&r, "data")))
+                .collect()
+            }
+        },
+        async {
+            if nrc_factory_ts_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT id, code_hash, hash_type, args FROM type_scripts WHERE id = ANY($1)",
+                    &[int_list(&nrc_factory_ts_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "id"), r))
+                .collect()
+            }
+        },
+    );
+
+    let mut addr_order: Vec<String> = Vec::new();
+    let mut per_addr: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    let push_transfer = |addr_order: &mut Vec<String>,
+                         per_addr: &mut std::collections::HashMap<String, Vec<Value>>,
+                         aid: String,
+                         val: Value| {
+        if !per_addr.contains_key(&aid) {
+            addr_order.push(aid.clone());
+        }
+        per_addr.entry(aid).or_default().push(val);
+    };
+
+    // 1. diff_normal_cells
+    let mut norm_keys: Vec<String> = Vec::new();
+    let mut norm_in: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut norm_out: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for c in in_cells {
+        if cell_type_of(c) == "normal" {
+            let k = get_str(c, "address_id");
+            if !norm_in.contains_key(&k) {
+                norm_keys.push(k.clone());
+            }
+            *norm_in.entry(k).or_default() += decimal_to_f64(c, "capacity");
+        }
+    }
+    for c in out_cells {
+        if cell_type_of(c) == "normal" {
+            let k = get_str(c, "address_id");
+            if !norm_in.contains_key(&k) && !norm_out.contains_key(&k) {
+                norm_keys.push(k.clone());
+            }
+            *norm_out.entry(k).or_default() += decimal_to_f64(c, "capacity");
+        }
+    }
+    for k in norm_keys {
+        let diff = norm_out.get(&k).copied().unwrap_or(0.0) - norm_in.get(&k).copied().unwrap_or(0.0);
+        push_transfer(
+            &mut addr_order,
+            &mut per_addr,
+            k,
+            serde_json::json!({
+                "capacity": format_rails_float_str(diff),
+                "cell_type": "normal",
+            }),
+        );
+    }
+
+    // 2. diff_udt_cells
+    let mut udt_keys: Vec<(String, String, String)> = Vec::new();
+    let mut udt_in: std::collections::HashMap<(String, String, String), (f64, f64)> =
+        std::collections::HashMap::new();
+    let mut udt_out: std::collections::HashMap<(String, String, String), (f64, f64)> =
+        std::collections::HashMap::new();
+    for c in in_cells {
+        let ct = cell_type_of(c);
+        if matches!(
+            ct.as_str(),
+            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
+        ) {
+            let k = (get_str(c, "address_id"), get_str(c, "type_hash"), ct);
+            if !udt_in.contains_key(&k) {
+                udt_keys.push(k.clone());
+            }
+            let e = udt_in.entry(k).or_default();
+            e.0 += decimal_to_f64(c, "capacity");
+            e.1 += decimal_to_f64(c, "udt_amount");
+        }
+    }
+    for c in out_cells {
+        let ct = cell_type_of(c);
+        if matches!(
+            ct.as_str(),
+            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
+        ) {
+            let k = (get_str(c, "address_id"), get_str(c, "type_hash"), ct);
+            if !udt_in.contains_key(&k) && !udt_out.contains_key(&k) {
+                udt_keys.push(k.clone());
+            }
+            let e = udt_out.entry(k).or_default();
+            e.0 += decimal_to_f64(c, "capacity");
+            e.1 += decimal_to_f64(c, "udt_amount");
+        }
+    }
+    for k in udt_keys {
+        let (ci, ai) = udt_in.get(&k).copied().unwrap_or((0.0, 0.0));
+        let (co, ao) = udt_out.get(&k).copied().unwrap_or((0.0, 0.0));
+        let u = udt_meta.get(&k.1);
+        push_transfer(
+            &mut addr_order,
+            &mut per_addr,
+            k.0.clone(),
+            serde_json::json!({
+                "capacity": format_rails_float_str(co - ci),
+                "cell_type": k.2,
+                "udt_info": {
+                    "symbol": u.map(|x| get_str(x, "symbol")).unwrap_or_default(),
+                    "decimal": u.map(|x| get_str(x, "decimal")).unwrap_or_default(),
+                    "type_hash": k.1,
+                    "amount": format!("{:.6}", ao - ai),
+                },
+            }),
+        );
+    }
+
+    // 3. diff_cota_nft_cells
+    if has_cota {
+        let mut cota_keys: Vec<String> = Vec::new();
+        let mut cota_in: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        let mut cota_out: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for c in in_cells {
+            if cell_type_of(c) == "cota_regular" {
+                let k = get_str(c, "address_id");
+                if !cota_in.contains_key(&k) {
+                    cota_keys.push(k.clone());
+                }
+                *cota_in.entry(k).or_default() += decimal_to_f64(c, "capacity");
+            }
+        }
+        for c in out_cells {
+            if cell_type_of(c) == "cota_regular" {
+                let k = get_str(c, "address_id");
+                if !cota_in.contains_key(&k) && !cota_out.contains_key(&k) {
+                    cota_keys.push(k.clone());
+                }
+                *cota_out.entry(k).or_default() += decimal_to_f64(c, "capacity");
+            }
+        }
+        for k in cota_keys {
+            let diff =
+                cota_out.get(&k).copied().unwrap_or(0.0) - cota_in.get(&k).copied().unwrap_or(0.0);
+            let mut info: Vec<Value> = Vec::new();
+            for tt in &cota_transfers {
+                if get_str(tt, "from_id") == k {
+                    info.push(hash_value_to_s(serde_json::json!({
+                        "name": tt.get("coll_name").cloned().unwrap_or(Value::Null),
+                        "count": -1,
+                        "token_id": tt.get("token_id").cloned().unwrap_or(Value::Null),
+                    })));
+                }
+                if get_str(tt, "to_id") == k {
+                    info.push(hash_value_to_s(serde_json::json!({
+                        "name": tt.get("coll_name").cloned().unwrap_or(Value::Null),
+                        "count": 1,
+                        "token_id": tt.get("token_id").cloned().unwrap_or(Value::Null),
+                    })));
+                }
+            }
+            push_transfer(
+                &mut addr_order,
+                &mut per_addr,
+                k,
+                serde_json::json!({
+                    "capacity": format_rails_float_str(diff),
+                    "cell_type": "cota_regular",
+                    "cota_info": info,
+                }),
+            );
+        }
+    }
+
+    // 4. diff_normal_nft_cells
+    let is_normal_nft = |ct: &str| {
+        matches!(
+            ct,
+            "m_nft_token"
+                | "nrc_721_token"
+                | "spore_cell"
+                | "did_cell"
+                | "m_nft_issuer"
+                | "m_nft_class"
+                | "nrc_721_factory"
+                | "cota_registry"
+                | "spore_cluster"
+        )
+    };
+    let mut nft_keys: Vec<(String, String, String)> = Vec::new();
+    let mut nft_in: std::collections::HashMap<(String, String, String), (f64, i64)> =
+        std::collections::HashMap::new();
+    let mut nft_out: std::collections::HashMap<(String, String, String), (f64, i64)> =
+        std::collections::HashMap::new();
+    let mut nft_first_cell: std::collections::HashMap<String, (&Map<String, Value>, String)> =
+        std::collections::HashMap::new();
+    for c in in_cells {
+        let ct = cell_type_of(c);
+        if is_normal_nft(&ct) {
+            let th = get_str(c, "type_hash");
+            nft_first_cell
+                .entry(th.clone())
+                .or_insert_with(|| (c, ct.clone()));
+            let k = (get_str(c, "address_id"), ct, th);
+            if !nft_in.contains_key(&k) {
+                nft_keys.push(k.clone());
+            }
+            let e = nft_in.entry(k).or_default();
+            e.0 += decimal_to_f64(c, "capacity");
+            e.1 -= 1;
+        }
+    }
+    for c in out_cells {
+        let ct = cell_type_of(c);
+        if is_normal_nft(&ct) {
+            let th = get_str(c, "type_hash");
+            nft_first_cell
+                .entry(th.clone())
+                .or_insert_with(|| (c, ct.clone()));
+            let k = (get_str(c, "address_id"), ct, th);
+            if !nft_in.contains_key(&k) && !nft_out.contains_key(&k) {
+                nft_keys.push(k.clone());
+            }
+            let e = nft_out.entry(k).or_default();
+            e.0 += decimal_to_f64(c, "capacity");
+            e.1 += 1;
+        }
+    }
+    if !nft_keys.is_empty() {
+        let mut nft_info_cache: std::collections::HashMap<String, Option<Map<String, Value>>> =
+            std::collections::HashMap::new();
+        for (th, (cell, ct)) in &nft_first_cell {
+            let info_opt = match ct.as_str() {
+                "m_nft_token" | "nrc_721_token" | "spore_cell" | "did_cell" => {
+                    let item = token_item_meta.get(th);
+                    let mut m = Map::new();
+                    m.insert(
+                        "token_id".into(),
+                        item.and_then(|x| x.get("token_id").cloned())
+                            .unwrap_or(Value::Null),
+                    );
+                    m.insert(
+                        "name".into(),
+                        item.and_then(|x| x.get("coll_name").cloned())
+                            .unwrap_or(Value::Null),
+                    );
+                    Some(m)
+                }
+                "m_nft_issuer" => {
+                    let data = cell_data_map
+                        .get(&get_str(cell, "id"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let mut m = Map::new();
+                    m.insert(
+                        "name".into(),
+                        Value::String(crate::v1::parse_m_nft_issuer_name(data)),
+                    );
+                    Some(m)
+                }
+                "m_nft_class" => {
+                    let data = cell_data_map
+                        .get(&get_str(cell, "id"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let (name, _) = crate::v1::parse_m_nft_class_data(data);
+                    let mut m = Map::new();
+                    m.insert("name".into(), Value::String(name));
+                    Some(m)
+                }
+                "nrc_721_factory" => {
+                    let tsid = get_str(cell, "type_script_id");
+                    let name_v = if let Some(ts) = nrc_factory_ts_map.get(&tsid) {
+                        let ch = get_str(ts, "code_hash");
+                        if !ch.is_empty() {
+                            one_bound(
+                                s,
+                                "SELECT name FROM nrc_factory_cells WHERE code_hash = ANY($1) AND hash_type = $2 AND args = $3 AND verified = true LIMIT 1",
+                                &[
+                                    bytes_list(hash_bytea_variants(&ch)),
+                                    txt(&get_str(ts, "hash_type")),
+                                    txt(&get_str(ts, "args")),
+                                ],
+                            )
+                            .await
+                            .and_then(|r| r.get("name").cloned())
+                            .unwrap_or(Value::Null)
+                        } else {
+                            Value::Null
+                        }
+                    } else {
+                        Value::Null
+                    };
+                    let mut m = Map::new();
+                    m.insert("name".into(), name_v);
+                    Some(m)
+                }
+                "spore_cluster" => {
+                    let data = cell_data_map
+                        .get(&get_str(cell, "id"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let mut m = Map::new();
+                    m.insert(
+                        "name".into(),
+                        parse_spore_cluster_name(data)
+                            .map(Value::String)
+                            .unwrap_or(Value::Null),
+                    );
+                    Some(m)
+                }
+                _ => None,
+            };
+            nft_info_cache.insert(th.clone(), info_opt);
+        }
+
+        for k in nft_keys {
+            let (ci, cnt_i) = nft_in.get(&k).copied().unwrap_or((0.0, 0));
+            let (co, cnt_o) = nft_out.get(&k).copied().unwrap_or((0.0, 0));
+            let mut obj = Map::new();
+            obj.insert(
+                "capacity".into(),
+                Value::String(format_rails_float_str(co - ci)),
+            );
+            obj.insert("cell_type".into(), Value::String(k.1.clone()));
+            obj.insert("count".into(), Value::Number((cnt_o + cnt_i).into()));
+            if let Some(Some(extra)) = nft_info_cache.get(&k.2) {
+                for (ek, ev) in extra {
+                    obj.insert(ek.clone(), ev.clone());
+                }
+            }
+            push_transfer(
+                &mut addr_order,
+                &mut per_addr,
+                k.0.clone(),
+                hash_value_to_s(Value::Object(obj)),
+            );
+        }
+    }
+
+    // 5. diff_dao_capacities
+    let mut dao_keys: Vec<(String, String)> = Vec::new();
+    let mut dao_in: std::collections::HashMap<(String, String), f64> =
+        std::collections::HashMap::new();
+    let mut dao_out: std::collections::HashMap<(String, String), f64> =
+        std::collections::HashMap::new();
+    for c in in_cells {
+        let ct = cell_type_of(c);
+        if matches!(ct.as_str(), "nervos_dao_deposit" | "nervos_dao_withdrawing") {
+            let k = (get_str(c, "address_id"), ct);
+            if !dao_in.contains_key(&k) {
+                dao_keys.push(k.clone());
+            }
+            *dao_in.entry(k).or_default() += decimal_to_f64(c, "capacity");
+        }
+    }
+    for c in out_cells {
+        let ct = cell_type_of(c);
+        if matches!(ct.as_str(), "nervos_dao_deposit" | "nervos_dao_withdrawing") {
+            let k = (get_str(c, "address_id"), ct);
+            if !dao_in.contains_key(&k) && !dao_out.contains_key(&k) {
+                dao_keys.push(k.clone());
+            }
+            *dao_out.entry(k).or_default() += decimal_to_f64(c, "capacity");
+        }
+    }
+    for k in dao_keys {
+        let diff =
+            dao_out.get(&k).copied().unwrap_or(0.0) - dao_in.get(&k).copied().unwrap_or(0.0);
+        push_transfer(
+            &mut addr_order,
+            &mut per_addr,
+            k.0.clone(),
+            serde_json::json!({
+                "capacity": format_rails_float_str(diff),
+                "cell_type": k.1,
+            }),
+        );
+    }
+
+    addr_order
+        .into_iter()
+        .filter_map(|aid| per_addr.remove(&aid).map(|tlist| (aid, tlist)))
+        .collect()
+}
+
 async fn tx_details(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(tx) = find_tx_row(&s, &id).await else {
         return notfound();
     };
-    let txid_str = get_str(&tx, "id");
-    let ins = crate::v1::display_cells_pub(&s, &tx, true).await;
-    let outs = crate::v1::display_cells_pub(&s, &tx, false).await;
-    let _ = txid_str;
-    // transfers aggregated by address (normal cells only), mirroring legacy details action shape
-    let mut caps: Map<String, Value> = Map::new();
-    let bump = |caps: &mut Map<String, Value>, rows: &Value, sign: i128| {
-        if let Value::Array(arr) = rows {
-            for r in arr {
-                if let Some(o) = r.as_object() {
-                    if o.get("cell_type").and_then(|v| v.as_str()) != Some("normal") {
-                        continue;
-                    }
-                    let addr = o
-                        .get("address_hash")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let cap: i128 = o
-                        .get("capacity")
-                        .map(|v| v.to_string().trim_matches('"').parse().unwrap_or(0))
-                        .unwrap_or(0);
-                    let cur: i128 = caps
-                        .get(&addr)
-                        .map(|v| v.to_string().trim_matches('"').parse().unwrap_or(0))
-                        .unwrap_or(0);
-                    caps.insert(addr, Value::String((cur + sign * cap).to_string()));
-                }
-            }
-        }
+    let txid_i: i64 = get_str(&tx, "id").parse().unwrap_or(-1);
+    let p1 = [int(txid_i)];
+    let p2 = [int(txid_i)];
+    let (in_cells, out_cells) = tokio::join!(
+        all_bound(
+            &s,
+            "SELECT co.id, co.capacity, co.cell_type, co.type_hash, co.udt_amount, co.address_id, co.type_script_id FROM cell_inputs ci JOIN cell_outputs co ON co.id = ci.previous_cell_output_id WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC",
+            &p1,
+        ),
+        all_bound(
+            &s,
+            "SELECT co.id, co.capacity, co.cell_type, co.type_hash, co.udt_amount, co.address_id, co.type_script_id FROM cell_outputs co WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC",
+            &p2,
+        ),
+    );
+    let combined = combine_transfers(&s, txid_i, &in_cells, &out_cells).await;
+    let addr_ids: Vec<String> = combined
+        .iter()
+        .map(|(aid, _)| aid.clone())
+        .filter(|x| !x.is_empty())
+        .collect();
+    let addr_map: std::collections::HashMap<String, String> = if addr_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        all_bound(
+            &s,
+            "SELECT id, address_hash FROM addresses WHERE id = ANY($1)",
+            &[int_list(&addr_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "id"), get_str(&r, "address_hash")))
+        .collect()
     };
-    bump(&mut caps, &ins, -1);
-    bump(&mut caps, &outs, 1);
-    let data: Vec<Value> = caps.into_iter().map(|(address, cap)| serde_json::json!({"address": address, "transfers": [{"asset":"CKB","capacity": cap, "token_name":"CKB","entity_type":"CKB","transfer_type":"simple_transfer"}]})).collect();
+    let data: Vec<Value> = combined
+        .into_iter()
+        .map(|(aid, tlist)| {
+            serde_json::json!({
+                "address": addr_map.get(&aid).cloned().unwrap_or_default(),
+                "transfers": tlist,
+            })
+        })
+        .collect();
 
     with_cache_control(
         json(v2_data(Value::Array(data))),
@@ -1086,13 +1634,7 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
         .collect();
     addr_ids.sort();
     addr_ids.dedup();
-    let udt_ths: Vec<String> = in_cells
-        .iter()
-        .chain(out_cells.iter())
-        .map(|c| get_str(c, "type_hash"))
-        .filter(|x| !x.is_empty())
-        .collect();
-    let (btc_by_ckb_addr, udt_meta) = tokio::join!(
+    let (btc_by_ckb_addr, combined) = tokio::join!(
         async {
             if addr_ids.is_empty() {
                 std::collections::HashMap::new()
@@ -1108,146 +1650,15 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
                 .collect()
             }
         },
-        async {
-            if udt_ths.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                all_bound(
-                    &s,
-                    "SELECT type_hash, symbol, decimal FROM udts WHERE type_hash = ANY($1) AND published = true",
-                    &[text_list(&udt_ths)],
-                )
-                .await
-                .into_iter()
-                .map(|r| (get_str(&r, "type_hash"), r))
-                .collect()
-            }
-        },
+        combine_transfers(&s, txid_i, &in_cells, &out_cells),
     );
-
-    // Preserve Rails `CellDataComparator#combine_transfers` insertion order:
-    // normal cells (inputs then outputs) merged with UDT cells (inputs then outputs).
-    let mut addr_order: Vec<String> = Vec::new();
-    let mut per_addr: std::collections::HashMap<String, Vec<Value>> =
-        std::collections::HashMap::new();
-    let push_transfer = |addr_order: &mut Vec<String>,
-                         per_addr: &mut std::collections::HashMap<String, Vec<Value>>,
-                         aid: String,
-                         val: Value| {
-        if !per_addr.contains_key(&aid) {
-            addr_order.push(aid.clone());
-        }
-        per_addr.entry(aid).or_default().push(val);
-    };
-
-    let mut norm_keys: Vec<String> = Vec::new();
-    let mut norm_in: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-    let mut norm_out: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
-    for c in &in_cells {
-        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| "normal".into());
-        if ct == "normal" {
-            let k = get_str(c, "address_id");
-            if !norm_in.contains_key(&k) {
-                norm_keys.push(k.clone());
-            }
-            *norm_in.entry(k).or_default() += decimal_to_f64(c, "capacity");
-        }
-    }
-    for c in &out_cells {
-        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| "normal".into());
-        if ct == "normal" {
-            let k = get_str(c, "address_id");
-            if !norm_in.contains_key(&k) && !norm_out.contains_key(&k) {
-                norm_keys.push(k.clone());
-            }
-            *norm_out.entry(k).or_default() += decimal_to_f64(c, "capacity");
-        }
-    }
-    for k in norm_keys {
-        let diff = norm_out.get(&k).copied().unwrap_or(0.0) - norm_in.get(&k).copied().unwrap_or(0.0);
-        push_transfer(
-            &mut addr_order,
-            &mut per_addr,
-            k,
-            serde_json::json!({
-                "capacity": format_rails_float_str(diff),
-                "cell_type": "normal",
-            }),
-        );
-    }
-
-    let mut udt_keys: Vec<(String, String, String)> = Vec::new();
-    let mut udt_in: std::collections::HashMap<(String, String, String), (f64, f64)> =
-        std::collections::HashMap::new();
-    let mut udt_out: std::collections::HashMap<(String, String, String), (f64, f64)> =
-        std::collections::HashMap::new();
-    for c in &in_cells {
-        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default();
-        if matches!(
-            ct.as_str(),
-            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
-        ) {
-            let k = (get_str(c, "address_id"), get_str(c, "type_hash"), ct);
-            if !udt_in.contains_key(&k) {
-                udt_keys.push(k.clone());
-            }
-            let e = udt_in.entry(k).or_default();
-            e.0 += decimal_to_f64(c, "capacity");
-            e.1 += decimal_to_f64(c, "udt_amount");
-        }
-    }
-    for c in &out_cells {
-        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default();
-        if matches!(
-            ct.as_str(),
-            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
-        ) {
-            let k = (get_str(c, "address_id"), get_str(c, "type_hash"), ct);
-            if !udt_in.contains_key(&k) && !udt_out.contains_key(&k) {
-                udt_keys.push(k.clone());
-            }
-            let e = udt_out.entry(k).or_default();
-            e.0 += decimal_to_f64(c, "capacity");
-            e.1 += decimal_to_f64(c, "udt_amount");
-        }
-    }
-    for k in udt_keys {
-        let (ci, ai) = udt_in.get(&k).copied().unwrap_or((0.0, 0.0));
-        let (co, ao) = udt_out.get(&k).copied().unwrap_or((0.0, 0.0));
-        let u = udt_meta.get(&k.1);
-        push_transfer(
-            &mut addr_order,
-            &mut per_addr,
-            k.0.clone(),
-            serde_json::json!({
-                "capacity": format_rails_float_str(co - ci),
-                "cell_type": k.2,
-                "udt_info": {
-                    "symbol": u.map(|x| get_str(x, "symbol")).unwrap_or_default(),
-                    "decimal": u.map(|x| get_str(x, "decimal")).unwrap_or_default(),
-                    "type_hash": k.1,
-                    "amount": format!("{:.6}", ao - ai),
-                },
-            }),
-        );
-    }
     let mut transfers: Vec<Value> = Vec::new();
-    for aid in addr_order {
-        if let Some(tlist) = per_addr.remove(&aid) {
-            if let Some(btc_addr) = btc_by_ckb_addr.get(&aid) {
-                transfers.push(serde_json::json!({
-                    "address": btc_addr,
-                    "transfers": tlist,
-                }));
-            }
+    for (aid, tlist) in combined {
+        if let Some(btc_addr) = btc_by_ckb_addr.get(&aid) {
+            transfers.push(serde_json::json!({
+                "address": btc_addr,
+                "transfers": tlist,
+            }));
         }
     }
 
