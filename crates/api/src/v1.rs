@@ -1568,14 +1568,14 @@ pub(crate) async fn lock_script_json(s: &AppState, a: &Map<String, Value>) -> Va
     let verified_name = if hash_type == "type" {
         one_bound(
             s,
-            "SELECT name FROM contracts WHERE verified = true AND deprecated = false AND type_hash = ANY($1) LIMIT 1",
+            "SELECT c.name FROM contracts c JOIN cell_outputs_live co ON co.id = c.deployed_cell_output_id WHERE c.verified = true AND c.type_hash = ANY($1) LIMIT 1",
             &[bytes_list(variants)],
         )
         .await
     } else {
         one_bound(
             s,
-            "SELECT name FROM contracts WHERE verified = true AND deprecated = false AND data_hash = ANY($1) LIMIT 1",
+            "SELECT c.name FROM contracts c JOIN cell_outputs_live co ON co.id = c.deployed_cell_output_id WHERE c.verified = true AND c.data_hash = ANY($1) LIMIT 1",
             &[bytes_list(variants)],
         )
         .await
@@ -1675,6 +1675,9 @@ pub(crate) async fn address_extras(
             "udt_type": type_name, "udt_type_script": ts,
         });
         if type_name == "omiga_inscription" {
+            if let Some(o) = entry.as_object_mut() {
+                o.remove("udt_icon_file");
+            }
             let uid: i64 = get_str(r, "udt_id").parse().unwrap_or(-1);
             if let Some(info) = one_bound(
                 s,
@@ -1690,7 +1693,7 @@ pub(crate) async fn address_extras(
                     );
                     o.insert(
                         "expected_supply".into(),
-                        Value::String(get_str(&info, "expected_supply")),
+                        decimal_capacity_str(&info, "expected_supply"),
                     );
                     o.insert(
                         "mint_status".into(),

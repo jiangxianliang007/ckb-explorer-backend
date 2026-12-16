@@ -113,7 +113,9 @@ async fn external_clients_via_mock_servers() {
     let r = app.clone().oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let v = j(r).await;
-    assert_eq!(v["abc123"]["txid"], "abc123");
+    assert_eq!(v["abc123"]["result"]["txid"], "abc123");
+    assert_eq!(v["abc123"]["error"], serde_json::Value::Null);
+    assert_eq!(v["abc123"]["id"], 1);
 
     // CoTA is_claimed via JSON-RPC mock
     let req = Request::builder()

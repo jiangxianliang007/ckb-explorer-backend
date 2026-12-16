@@ -277,7 +277,13 @@ pub fn address_attrs(
         "transactions_count".into(),
         sfield(m, "ckb_transactions_count"),
     );
-    a.insert("dao_deposit".into(), sfield(m, "dao_deposit"));
+    // Rails `object.dao_deposit.to_s`: nil -> "" (not "0").
+    let dao_dep = match m.get("dao_deposit") {
+        Some(Value::String(x)) => Value::String(x.clone()),
+        Some(Value::Number(n)) => Value::String(n.to_string()),
+        _ => Value::String(String::new()),
+    };
+    a.insert("dao_deposit".into(), dao_dep);
     a.insert("interest".into(), sfield(m, "interest"));
     a.insert("is_special".into(), Value::String(is_special.to_string()));
     if is_special {
