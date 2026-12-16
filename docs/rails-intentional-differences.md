@@ -1,0 +1,86 @@
+# Intentional Differences from Legacy Rails (`ckb-explorer`)
+
+This document records every deliberate behavioral or wire-format difference between `ckb-explorer-rust` and the legacy Ruby on Rails implementation (`../ckb-explorer`).
+
+During shadow-traffic verification (`diff-sidecar`), these items will legitimately show up as diffs against Rails and should **not** be treated as regressions.
+
+---
+
+## 1. UTC Timestamps Instead of Server Local Timezone (`+0800`)
+
+- **Legacy Rails**: Serializes timestamps in the server's local timezone (`+0800` / `+08:00`, e.g., `"2024-04-16 14:59:32 +0800"` in V1 and `"2025-01-07T18:44:54.329+08:00"` in V2).
+- **Rust**: Always serializes timestamps in **UTC**:
+  - V1 `created_at` ([shaping.rs](../crates/api/src/shaping.rs)): `"YYYY-MM-DD HH:MM:SS UTC"` (e.g., `"2024-04-16 06:59:32 UTC"`).
+  - V2 `created_at` / `updated_at` (NFT collections/items/transfers, scripts deployed cells): UTC timestamps directly from PostgreSQL (`"YYYY-MM-DD HH:MM:SS.ffffff"`).
+- **Rationale**: API timestamps should be timezone-independent UTC rather than coupled to the deployment host's local timezone.
+
+---
+
+## 2. Exact Integer Milliseconds for `create_timestamp`
+
+- **Legacy Rails**: Computes `(object.created_at.to_f * 1000).to_i.to_s`. Because CRuby converts nanosecond timestamps into 64-bit IEEE-754 floats before multiplying by `1000`, certain sub-second values lose precision and truncate 1 ms low (e.g., `.378` becomes `...377`).
+- **Rust** ([shaping.rs](../crates/api/src/shaping.rs)): Uses exact integer milliseconds (`utc.timestamp_millis().to_string()`).
+- **Rationale**: Avoids replicating a floating-point precision bug from CRuby `Time#to_f`.
+
+---
+
+## 3. Clean Integer / Decimal Formatting (No Spurious `.0` Suffixes)
+
+- **Legacy Rails**: PostgreSQL `numeric` columns (such as `capacity` in shannons, integer counts, and computed diffs) are mapped by ActiveRecord to Ruby `BigDecimal` or `Float`, whose `.to_s` appends a spurious `".0"` to whole integers (e.g., `"7000000000.0"`, `"0.0"`, `"-389995000161096.0"`).
+- **Rust**: Emits clean integer strings when the fractional part is zero (e.g., `"7000000000"`, `"0"`, `"-389995000161096"`), while keeping real fractional digits intact (e.g., `"50094734869.34246764"`).
+- **Affected endpoints / fields**:
+  - V1 `display_inputs` / `display_outputs` / `address_live_cells`: `capacity` ([v1.rs](../crates/api/src/v1.rs))
+  - V1 `omiga_inscription_info`: `decimal` ([v1.rs](../crates/api/src/v1.rs))
+  - V1 `/api/v1/contracts/nervos_dao`: `deposit_changes`, `depositor_changes`, `unclaimed_compensation_changes`, `claimed_compensation_changes` ([v1.rs](../crates/api/src/v1.rs))
+  - V1 `/api/v1/daily_statistics/:id` & `/api/v1/epoch_statistics/:id`: `liquidity`, `avg_difficulty`, `avg_hash_rate`, `circulation_ratio`, etc. when exact integers ([v1.rs](../crates/api/src/v1.rs))
+  - V1 `/api/v1/market_data` (`total_supply`, `circulating_supply`): whole-CKB values omit `.0` ([v1.rs](../crates/api/src/v1.rs))
+  - V1 `/api/v1/udts/:id` (Omiga inscription): `mint_limit`, `expected_supply` ([v1.rs](../crates/api/src/v1.rs))
+  - V2 `/api/v2/ckb_transactions/:id/rgb_digest` & `/details`: `transfers[*].capacity` ([v2.rs](../crates/api/src/v2.rs))
+  - V2 `/api/v2/scripts/general_info` & `/deployed_cells`: `capacity_of_deployed_cells`, `capacity` ([v2.rs](../crates/api/src/v2.rs))
+- **Related numeric text difference**:
+  - V1 `/api/v1/distribution_data/average_block_time`: `avg_block_time_daily` / `avg_block_time_weekly` emit the PostgreSQL `numeric` text directly (may include trailing zeros such as `"89247.629549549550"` vs Rails `"89247.62954954955"`). The numeric values are identical.
+- **Rationale**: Shannon amounts and counts are integers; emitting `".0"` breaks integer parsers such as JavaScript `BigInt(...)` and reflects an ActiveRecord artifact rather than domain semantics.
+
+---
+
+## 4. JSON `null` Instead of Legacy Empty-Value Sentinels
+
+- **`/api/v2/das_accounts`** ([v2.rs](../crates/api/src/v2.rs)):
+  - **Legacy Rails**: Returns empty string `""` for addresses without a DAS reverse record.
+  - **Rust**: Returns `null` when an address has no DAS reverse record. Addresses whose lock args do not start with `0x05` (the only algorithm supported by DAS reverse lookup) are short-circuited without reading or writing Redis, preventing unbounded negative-cache growth.
+- **`/api/v2/scripts/general_info`** ([v2.rs](../crates/api/src/v2.rs)):
+  - **Legacy Rails**: Interpolates `"#{contract.contract_cell&.tx_hash}-#{contract.contract_cell&.cell_index}"`, yielding `"-"` when `contract_cell` is `nil`.
+  - **Rust**: Returns `null` for `script_out_point` when `contract_cell` is absent.
+- **Rationale**: `null` is the proper JSON representation of absent values; `"-"` was an accidental Ruby string-interpolation artifact.
+
+---
+
+## 5. Mega-Address Transaction Count Fast Path (`>= 100,000` txs)
+
+- **Affected endpoints**: `/api/v1/addresses/:id`, `/api/v1/address_transactions/:id` ([v1.rs](../crates/api/src/v1.rs), `count_address_txs`).
+- **Legacy Rails**: Runs `SELECT count(*) FROM account_books WHERE address_id = $1` for every address. For whale/exchange addresses with 1M–2M+ rows in `account_books`, this query takes 7–15s and frequently times out.
+- **Rust**:
+  - If `addresses.ckb_transactions_count >= 100_000`, returns the background-worker-maintained `addresses.ckb_transactions_count` directly (0 ms, zero RDS scan).
+  - Below `100_000`, executes an Index-Only Scan (`SELECT count(*) FROM account_books WHERE address_id = $1`) cached in Redis for 15s, falling back to `addresses.ckb_transactions_count` on DB error/timeout.
+- **Trade-off**: For mega-addresses (`>= 100,000` txs), `transactions_count` / `meta.total` reflects the worker counter rather than a live full count, eliminating 15s RDS timeouts under production load.
+
+---
+
+## 6. Cache Architecture (Redis Required, No Memcached / In-Process Fallback)
+
+- **Legacy Rails**: Uses `Rails.cache` backed by the shared `ckb-explorer-redis` instance (also used by Sidekiq) plus per-pod `Rack::Cache` HTTP caching (which can serve stale 30-minute responses on endpoints like `/api/v1/market_data`).
+- **Rust** ([cache.rs](../crates/core/src/cache.rs)):
+  - Requires a valid, reachable `REDIS_URL` at startup (fail-fast; no silent in-process memory cache fallback and no Memcached client).
+  - Runs against an isolated Redis instance (`ckb-explorer-rust-redis`) in production so API caching cannot trigger OOM on Sidekiq's Redis.
+  - Does not embed per-pod `Rack::Cache`, so `/api/v1/market_data` always reflects current chain state (with `unmade_dao_interests` cached in Redis for 24h).
+
+---
+
+## 7. Non-Bug Ordering Differences on Underspecified Rails Queries
+
+Several legacy Rails queries sort by a non-unique column without a secondary tie-breaker, so PostgreSQL may return equal-key rows in a different order across executions or plans:
+
+- `/api/v1/address_live_cells/:id?sort=capacity.desc` (ties on `capacity`)
+- `/api/v2/nft/transfers` (ties on `transaction_id`)
+- `/api/v2/nft/collections?sort=transactions.desc` (ties on `transfers_count`)
+- `/api/v1/transactions/:id` `cell_deps[*].script` when a single `dep_group` cell matches multiple `contracts` rows with `is_primary = true` (Rails `has_one` runs an unordered `LIMIT 1`, whereas Rust orders deterministically by `ct.id ASC`)
