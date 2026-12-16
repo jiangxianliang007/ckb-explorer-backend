@@ -109,7 +109,7 @@ async fn global_epoch_max_stats(s: &AppState) -> (Value, Value, Value, Value) {
     (lb, mbc, ltb, mtc)
 }
 
-async fn coinbase_extras(s: &AppState, row: &Map<String, Value>) -> (Value, Value, Value, Value) {
+pub(crate) async fn coinbase_extras(s: &AppState, row: &Map<String, Value>) -> (Value, Value, Value, Value) {
     let epoch = get_str(row, "epoch").parse::<i64>().unwrap_or(-1);
     let p = [int(epoch)];
     let (es_opt, (glb, gmc, _, _)) = tokio::join!(
@@ -255,7 +255,7 @@ async fn address_txs(
 ) -> (Vec<Map<String, Value>>, i64) {
     let aid: i64 = get_str(addr, "id").parse().unwrap_or(-1);
     let updated_ts = epoch_secs(addr, "updated_at");
-    let cache_key = format!("address_tx_count:{aid}:{updated_ts}");
+    let cache_key = format!("address_tx_committed_count:{aid}:{updated_ts}");
     let total = if let Some(cached) = s.cache_get(&cache_key).await {
         cached.parse::<i64>().unwrap_or(0)
     } else {
@@ -331,7 +331,7 @@ async fn txs_preview_json_opts(
         let ((is_rgb, is_btc, rgb_txid, rgb_step), (ins_preview, ins_count), (outs_preview, outs_count)) = tokio::join!(
             tx_rgb_flags_pub(s, txid),
             display_cells_paged(s, r, true, Some((10, 0))),
-            display_cells_paged(s, r, false, Some((10, 0))),
+            display_cells_paged(s, r, false, if is_cellbase { None } else { Some((10, 0)) }),
         );
         let ins_count = if is_cellbase { 1 } else { ins_count };
         let income = if with_income {
@@ -603,7 +603,7 @@ async fn fetch_cell_enrichment(
         }
         all_bound(
             s,
-            "SELECT type_hash, symbol, full_name, decimal, published FROM udts WHERE type_hash = ANY($1)",
+            "SELECT type_hash, symbol, full_name, decimal, published FROM udts WHERE type_hash = ANY($1) AND (published = true OR udt_type = 4)",
             &[text_list(&udt_type_hashes)],
         )
         .await
@@ -843,10 +843,22 @@ fn build_omiga_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment)
             );
             enr.omiga_infos.get(&k)
         });
+        let dec_val = info
+            .and_then(|i| i.get("decimal"))
+            .and_then(|v| match v {
+                Value::String(s) if !s.is_empty() => Some(if s.contains('.') {
+                    Value::String(s.clone())
+                } else {
+                    Value::String(format!("{s}.0"))
+                }),
+                Value::Number(n) => Some(Value::String(format!("{n}.0"))),
+                _ => None,
+            })
+            .unwrap_or(Value::Null);
         hash_value_to_s(serde_json::json!({
             "symbol": info.and_then(|i| i.get("symbol")).cloned().unwrap_or(Value::Null),
             "name": info.and_then(|i| i.get("name")).cloned().unwrap_or(Value::Null),
-            "decimal": info.and_then(|i| i.get("decimal")).cloned().unwrap_or(Value::Null),
+            "decimal": dec_val,
             "amount": 0,
         }))
     } else {
@@ -2017,17 +2029,68 @@ pub(crate) async fn address_extras(
     a: &Map<String, Value>,
 ) -> (Value, bool, Option<Value>, Value, Value) {
     let aid: i64 = get_str(a, "id").parse().unwrap_or(-1);
-    let rows = all_bound(s, "SELECT ua.symbol, ua.full_name, ua.nft_token_id, ua.decimal, ua.amount, ua.udt_type AS ua_udt_type, u.type_hash AS u_type_hash, u.icon_file, u.udt_type AS u_type, u.total_amount, u.published, u.code_hash, u.args, u.hash_type, u.id AS udt_id FROM udt_accounts ua JOIN udts u ON u.id = ua.udt_id WHERE ua.address_id = $1 AND ua.published = true", &[int(aid)]).await;
+    let rows = all_bound(s, "SELECT ua.symbol, ua.full_name, ua.nft_token_id, ua.decimal, ua.amount, ua.udt_type AS ua_udt_type, COALESCE(ua.type_hash, u.type_hash) AS u_type_hash, u.icon_file, u.udt_type AS u_type, u.total_amount, u.published, u.code_hash, u.args, u.hash_type, u.id AS udt_id, u.symbol AS u_symbol, u.nrc_factory_cell_id FROM udt_accounts ua LEFT JOIN udts u ON u.id = ua.udt_id WHERE ua.address_id = $1 AND ua.published = true", &[int(aid)]).await;
     let mut accounts = Vec::new();
     for r in &rows {
-        let type_name = enum_name("udt_type", r.get("u_type").unwrap_or(&Value::Null))
-            .map(|v| v.as_str().unwrap_or("").to_string())
-            .unwrap_or_default();
+        let type_name = enum_name(
+            "udt_type",
+            r.get("ua_udt_type")
+                .filter(|v| !v.is_null())
+                .or_else(|| r.get("u_type"))
+                .unwrap_or(&Value::Null),
+        )
+        .map(|v| v.as_str().unwrap_or("").to_string())
+        .unwrap_or_default();
+        if type_name == "ssri" {
+            accounts.push(Value::Null);
+            continue;
+        }
         let ts = if r.get("published") == Some(&Value::Bool(true)) {
             serde_json::json!({"args": r.get("args").cloned().unwrap_or(Value::Null), "code_hash": r.get("code_hash").cloned().unwrap_or(Value::Null), "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null)})
         } else {
             Value::Null
         };
+        let icon_val = rewrite_udt_icon_file(r.get("icon_file"));
+        if type_name == "nrc_721_token" {
+            let fid: i64 = get_str(r, "nrc_factory_cell_id").parse().unwrap_or(-1);
+            let factory = if fid >= 0 {
+                one_bound(
+                    s,
+                    "SELECT nfc.symbol, nfc.base_token_uri, cts.script_hash AS coll_type_hash FROM nrc_factory_cells nfc LEFT JOIN token_collections tc ON tc.cell_id = nfc.id LEFT JOIN type_scripts cts ON cts.id = tc.type_script_id WHERE nfc.id = $1 LIMIT 1",
+                    &[int(fid)],
+                )
+                .await
+            } else {
+                None
+            };
+            let sym = factory
+                .as_ref()
+                .and_then(|f| f.get("symbol"))
+                .filter(|v| !v.is_null())
+                .cloned()
+                .or_else(|| r.get("u_symbol").cloned())
+                .unwrap_or(Value::Null);
+            let coll_th = factory
+                .as_ref()
+                .and_then(|f| f.get("coll_type_hash"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let base_uri = factory
+                .as_ref()
+                .map(|f| get_str(f, "base_token_uri"))
+                .unwrap_or_default();
+            let nft_tid = get_str(r, "nft_token_id");
+            accounts.push(serde_json::json!({
+                "symbol": sym,
+                "amount": nft_tid,
+                "type_hash": r.get("u_type_hash").cloned().unwrap_or(Value::Null),
+                "collection": { "type_hash": coll_th },
+                "udt_icon_file": format!("{base_uri}/{nft_tid}"),
+                "udt_type": type_name,
+                "udt_type_script": ts,
+            }));
+            continue;
+        }
         if type_name == "m_nft_token" {
             let th = get_str(r, "u_type_hash");
             let coll_th = one_bound(
@@ -2044,7 +2107,7 @@ pub(crate) async fn address_extras(
                 "amount": get_str(r, "amount"),
                 "type_hash": r.get("u_type_hash").cloned().unwrap_or(Value::Null),
                 "collection": { "type_hash": coll_th },
-                "udt_icon_file": r.get("icon_file").cloned().unwrap_or(Value::Null),
+                "udt_icon_file": icon_val,
                 "udt_type": type_name,
                 "udt_type_script": ts,
             }));
@@ -2086,7 +2149,7 @@ pub(crate) async fn address_extras(
             "symbol": r.get("symbol").cloned().unwrap_or(Value::Null),
             "decimal": get_str(r, "decimal"), "amount": get_str(r, "amount"),
             "type_hash": r.get("u_type_hash").cloned().unwrap_or(Value::Null),
-            "udt_icon_file": r.get("icon_file").cloned().unwrap_or(Value::Null),
+            "udt_icon_file": icon_val,
             "udt_type": type_name, "udt_type_script": ts,
         });
         if type_name == "omiga_inscription" {
@@ -2182,37 +2245,102 @@ async fn block_txs(
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    match find_block(&s, &id).await {
-        Ok(b) => {
-            let bid = get_str(&b, "id").parse::<i64>().unwrap_or(-1);
-            let total = get_i64(&b, "ckb_transactions_count");
-            match page_rows_no_count(
-                &s,
-                "ckb_transactions",
-                "*",
-                "tx_index ASC",
-                page,
-                per,
-                &format!("block_id = {bid}"),
-            )
-            .await
-            {
-                Ok(rows) => {
-                    let actual_total = if total > 0 || rows.is_empty() {
-                        total
-                    } else {
-                        rows.len() as i64
-                    };
-                    with_cache_control(
-                        txs_json(&s, rows, page, per, actual_total).await,
-                        "max-age=10, public, must-revalidate, stale-while-revalidate=5",
-                    )
-                }
-                Err(_) => err_empty_404(),
-            }
-        }
-        Err(r) => r,
+    const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=5";
+    let valid_block_hash =
+        id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_block_hash {
+        return with_cache_control(
+            e(
+                1011,
+                "Block Hash Invalid",
+                "Block hash is invalid",
+                422,
+            ),
+            CC,
+        );
     }
+    let Some(b) = one_bound(
+        &s,
+        "SELECT id, ckb_transactions_count FROM blocks WHERE block_hash = ANY($1) LIMIT 1",
+        &[bytes_list(hash_bytea_variants(&id))],
+    )
+    .await
+    else {
+        return with_cache_control(
+            e(
+                1012,
+                "Block Transactions Not Found",
+                "No transaction records found by given block hash",
+                404,
+            ),
+            CC,
+        );
+    };
+    let bid = get_str(&b, "id").parse::<i64>().unwrap_or(-1);
+    let tx_hash_q = q.get("tx_hash").filter(|v| !v.is_empty());
+    let addr_hash_q = q.get("address_hash").filter(|v| !v.is_empty());
+    if tx_hash_q.is_none() && addr_hash_q.is_none() {
+        let total = get_i64(&b, "ckb_transactions_count");
+        return match page_rows_no_count(
+            &s,
+            "ckb_transactions",
+            "*",
+            "tx_index ASC",
+            page,
+            per,
+            &format!("block_id = {bid}"),
+        )
+        .await
+        {
+            Ok(rows) => {
+                let actual_total = if total > 0 || rows.is_empty() {
+                    total
+                } else {
+                    rows.len() as i64
+                };
+                with_cache_control(txs_json(&s, rows, page, per, actual_total).await, CC)
+            }
+            Err(_) => err_empty_404(),
+        };
+    }
+    let mut conds = vec![format!("t.block_id = {bid}")];
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut extra_join = String::new();
+    let mut idx = 1usize;
+    if let Some(txh) = tx_hash_q {
+        if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
+            return with_cache_control(
+                e(1005, "URI parameters is invalid", "URI parameters should be a transaction hash", 422),
+                CC,
+            );
+        }
+        conds.push(format!("t.tx_hash = ANY(${idx})"));
+        params.push(bytes_list(hash_bytea_variants(txh)));
+        idx += 1;
+    }
+    if let Some(ah) = addr_hash_q {
+        let a = match find_address(&s, ah).await {
+            Ok(a) => a,
+            Err(r) => return with_cache_control(r, CC),
+        };
+        let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
+        extra_join = " JOIN account_books ab ON ab.ckb_transaction_id = t.id".to_string();
+        conds.push(format!("ab.address_id = ${idx}"));
+        params.push(int(aid));
+    }
+    let where_sql = conds.join(" AND ");
+    let offset = (page - 1).max(0) * per;
+    let list_sql = format!(
+        "SELECT t.* FROM ckb_transactions t{extra_join} WHERE {where_sql} ORDER BY t.tx_index ASC LIMIT {per} OFFSET {offset}"
+    );
+    let cnt_sql = format!(
+        "SELECT count(*) AS c FROM ckb_transactions t{extra_join} WHERE {where_sql}"
+    );
+    let (rows, total) = tokio::join!(
+        all_bound(&s, &list_sql, &params),
+        count_bound(&s, &cnt_sql, &params),
+    );
+    with_cache_control(txs_json(&s, rows, page, per, total).await, CC)
 }
 /// Single-pass live cell stats + cached account_books tx count for `/api/v1/addresses/:id`
 /// (mirrors Ruby PR #2966 `Address#live_cell_stats` + `Address#current_ckb_transactions_count`).
@@ -2277,28 +2405,63 @@ async fn enrich_address_live_stats(s: &AppState, r: &Map<String, Value>) -> Map<
     out
 }
 
-async fn address_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+async fn address_show(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=10";
     let is_lock_hash = id.starts_with("0x") && id.len() == 66;
     let is_ckb_addr = id.starts_with("ckb1") || id.starts_with("ckt1");
+    let page: i64 = q
+        .get("page")
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let per: i64 = q
+        .get("page_size")
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .map(|n: i64| n.min(100))
+        .unwrap_or(100);
     match find_addresses(&s, &id).await {
         Ok(rows) => {
             if is_lock_hash {
                 let r = &rows[0];
-                let (udt_accounts, is_special, special_address, btc_hash, lock_script) =
-                    address_extras(&s, r).await;
-                let attrs = address_attrs(
-                    r,
-                    None,
-                    udt_accounts,
-                    is_special,
-                    special_address,
-                    btc_hash,
-                    lock_script,
-                );
-                return with_cache_control(
-                    json(v1_data(&row_id(r), "lock_hash", attrs)),
-                    "max-age=10, public, must-revalidate, stale-while-revalidate=10",
-                );
+                let (_, is_special, special_address, _, lock_script) = address_extras(&s, r).await;
+                let node_lock_script = lock_script
+                    .as_object()
+                    .map(|o| {
+                        serde_json::json!({
+                            "args": o.get("args").cloned().unwrap_or(Value::Null),
+                            "code_hash": o.get("code_hash").cloned().unwrap_or(Value::Null),
+                            "hash_type": o.get("hash_type").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                let mut attrs = serde_json::json!({
+                    "lock_info": r.get("lock_info").cloned().unwrap_or(Value::Null),
+                    "address_hash": r.get("address_hash").cloned().unwrap_or(Value::Null),
+                    "lock_hash": r.get("lock_hash").cloned().unwrap_or(Value::Null),
+                    "balance": get_str(r, "balance"),
+                    "transactions_count": get_str(r, "ckb_transactions_count"),
+                    "dao_deposit": get_str(r, "dao_deposit"),
+                    "interest": get_str(r, "interest"),
+                    "is_special": is_special.to_string(),
+                    "live_cells_count": get_str(r, "live_cells_count"),
+                    "mined_blocks_count": get_str(r, "mined_blocks_count"),
+                    "lock_script": node_lock_script,
+                    "balance_occupied": get_str(r, "balance_occupied"),
+                });
+                if is_special {
+                    if let Value::Object(ref mut m) = attrs {
+                        m.insert(
+                            "special_address".into(),
+                            special_address.unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                return with_cache_control(json(v1_data(&row_id(r), "lock_hash", attrs)), CC);
             }
             let mut items = Vec::with_capacity(rows.len());
             for r in &rows {
@@ -2318,14 +2481,11 @@ async fn address_show(State(s): State<AppState>, Path(id): Path<String>) -> Resp
             }
             let total = items.len() as i64;
             with_cache_control(
-                json(v1_list(items, "address", meta_v1(1, 100, total))),
-                "max-age=10, public, must-revalidate, stale-while-revalidate=10",
+                json(v1_list(items, "address", meta_v1(page, per, total))),
+                CC,
             )
         }
-        Err(r) => with_cache_control(
-            r,
-            "max-age=10, public, must-revalidate, stale-while-revalidate=10",
-        ),
+        Err(r) => with_cache_control(r, CC),
     }
 }
 async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response {
@@ -2365,7 +2525,7 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
                         &p2,
                     ),
                 );
-                let meta = meta_v1_with_limit(page, per, total, 500);
+                let meta = meta_v1_with_limit(page, per, total, s.cfg.query_default_limit);
                 return with_cache_control(
                     txs_preview_json_opts(&s, rows, meta, false, None).await,
                     CC,
@@ -2386,37 +2546,66 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
         } else {
             None
         };
-        let meta = meta_v1_with_limit(page, per, total, 500);
+        let meta = meta_v1_with_limit(page, per, total, s.cfg.query_default_limit);
         return with_cache_control(
             txs_preview_json_opts(&s, rows, meta, true, replace).await,
             CC,
         );
     }
-    let a = match find_address(&s, &id).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    let aid = get_str(&a, "id").parse::<i64>().unwrap_or(-1);
     match kind {
         "dao" => {
+            let a = match find_address(&s, &id).await {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            let aid = get_str(&a, "id").parse::<i64>().unwrap_or(-1);
             let rows = all_bound(
                 &s,
-                &format!("SELECT t.* FROM ckb_transactions t JOIN dao_events de ON de.ckb_transaction_id = t.id WHERE de.address_id = $1 ORDER BY t.id DESC LIMIT {per} OFFSET {offset}"),
+                &format!("SELECT DISTINCT t.* FROM ckb_transactions t JOIN dao_events de ON de.ckb_transaction_id = t.id WHERE de.address_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
                 &[int(aid)],
             )
             .await;
             let total = count_bound(
                 &s,
-                "SELECT count(*) AS c FROM dao_events WHERE address_id = $1",
+                "SELECT count(DISTINCT ckb_transaction_id) AS c FROM dao_events WHERE address_id = $1",
                 &[int(aid)],
             )
             .await;
             txs_preview_json(&s, rows, page, per, total, false).await
         }
         "udt" => {
+            let a = match find_address(&s, &id).await {
+                Ok(a) => a,
+                Err(r) => return r,
+            };
+            let aid = get_str(&a, "id").parse::<i64>().unwrap_or(-1);
+            if let Some(th) = q.get("type_hash").filter(|v| !v.is_empty()) {
+                let valid_th =
+                    th.starts_with("0x") && th.len() == 66 && th[2..].bytes().all(|b| b.is_ascii_hexdigit());
+                if !valid_th {
+                    return e(1025, "URI parameters is invalid", "URI parameters should be a type hash", 422);
+                }
+                let Some(u) = find_udt(&s, th).await else {
+                    return udt_err();
+                };
+                let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
+                let rows = all_bound(
+                    &s,
+                    &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id WHERE ut.udt_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
+                    &[int(uid)],
+                )
+                .await;
+                let total = count_bound(
+                    &s,
+                    "SELECT count(*) AS c FROM udt_transactions WHERE udt_id = $1",
+                    &[int(uid)],
+                )
+                .await;
+                return txs_preview_json(&s, rows, page, per, total, false).await;
+            }
             let rows = all_bound(
                 &s,
-                &format!("SELECT t.* FROM ckb_transactions t JOIN address_udt_transactions aut ON aut.ckb_transaction_id = t.id WHERE aut.address_id = $1 ORDER BY t.id DESC LIMIT {per} OFFSET {offset}"),
+                &format!("SELECT t.* FROM ckb_transactions t JOIN address_udt_transactions aut ON aut.ckb_transaction_id = t.id WHERE aut.address_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
                 &[int(aid)],
             )
             .await;
@@ -2429,42 +2618,65 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
             txs_preview_json(&s, rows, page, per, total, false).await
         }
         _ => {
+            const PCC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=10";
+            let addrs = match find_addresses(&s, &id).await {
+                Ok(v) => v,
+                Err(r) => return with_cache_control(r, PCC),
+            };
+            let aids: Vec<String> = addrs.iter().map(|a| get_str(a, "id")).collect();
+            let sort_raw = q.get("sort").map(|x| x.as_str()).unwrap_or("time.desc");
+            let (sort_col, sort_dir) = {
+                let mut it = sort_raw.splitn(2, '.');
+                let c = match it.next().unwrap_or("time") {
+                    "time" => "t.block_timestamp",
+                    _ => "t.id",
+                };
+                let d = match it.next() {
+                    Some(o) if o.eq_ignore_ascii_case("desc") => "DESC",
+                    _ => "ASC",
+                };
+                (c, d)
+            };
             let rows = all_bound(
                 &s,
-                &format!("SELECT t.*, ab.income AS ab_income FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 ORDER BY t.id DESC LIMIT {per} OFFSET {offset}"),
-                &[int(aid)],
+                &format!("SELECT t.*, ab.income AS ab_income FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} NULLS LAST LIMIT {per} OFFSET {offset}"),
+                &[int_list(&aids)],
             )
             .await;
             let total = count_bound(
                 &s,
-                "SELECT count(*) AS c FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1",
-                &[int(aid)],
+                "SELECT count(*) AS c FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = ANY($1)",
+                &[int_list(&aids)],
             )
             .await;
+            let db_addr = addrs
+                .first()
+                .map(|a| get_str(a, "address_hash"))
+                .unwrap_or_default();
+            let replace = if (id.starts_with("ckb1") || id.starts_with("ckt1"))
+                && !db_addr.is_empty()
+                && db_addr != id
+            {
+                Some((db_addr.as_str(), id.as_str()))
+            } else {
+                None
+            };
             with_cache_control(
-                txs_preview_json(&s, rows, page, per, total, true).await,
-                "max-age=10, public, must-revalidate, stale-while-revalidate=10",
+                txs_preview_json_opts(&s, rows, meta_v1(page, per, total), true, replace).await,
+                PCC,
             )
         }
     }
 }
 async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
+    const CC: &str = "max-age=60, public, must-revalidate, stale-while-revalidate=10";
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
     let addrs = match find_addresses(&s, &id).await {
         Ok(v) => v,
-        Err(r) => {
-            return if live {
-                with_cache_control(
-                    r,
-                    "max-age=60, public, must-revalidate, stale-while-revalidate=10",
-                )
-            } else {
-                r
-            };
-        }
+        Err(r) => return with_cache_control(r, CC),
     };
     let aids: Vec<String> = addrs.iter().map(|a| get_str(a, "id")).collect();
     let table = if live {
@@ -2491,108 +2703,96 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
         (c, d)
     };
 
-    let bound_status = q.get("bound_status").filter(|x| !x.is_empty());
-    let tag = q.get("tag").filter(|x| !x.is_empty()).map(|x| x.as_str());
-
-    let (rows, total) = if let Some(tag_val) = tag {
-        match tag_val {
-            "fiber" => {
-                if let Some(ch) = s.cfg.fiber_funding_code_hash.as_deref().and_then(hex_bytes) {
-                    let rows = all_bound(
-                        &s,
-                        &format!("SELECT co.* FROM {table} co JOIN lock_scripts ls ON ls.id = co.lock_script_id WHERE co.address_id = ANY($1) AND ls.code_hash = $2 ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"),
-                        &[int_list(&aids), bytes(ch.clone())],
-                    )
-                    .await;
-                    let total = count_bound(
-                        &s,
-                        &format!("SELECT count(*) AS c FROM {table} co JOIN lock_scripts ls ON ls.id = co.lock_script_id WHERE co.address_id = ANY($1) AND ls.code_hash = $2"),
-                        &[int_list(&aids), bytes(ch)],
-                    )
-                    .await;
-                    (rows, total)
-                } else {
-                    (vec![], 0)
-                }
-            }
-            "multisig" => {
-                let m1 = s.cfg.multisig_code_hash.as_deref().and_then(hex_bytes);
-                let m2 = s
-                    .cfg
-                    .secp_multisig_cell_type_hash
-                    .as_deref()
-                    .and_then(hex_bytes);
-                match (m1, m2) {
-                    (Some(c1), Some(c2)) => {
-                        let rows = all_bound(
-                            &s,
-                            &format!("SELECT co.* FROM {table} co JOIN lock_scripts ls ON ls.id = co.lock_script_id WHERE co.address_id = ANY($1) AND ((ls.code_hash = $2 AND ls.hash_type = 'data1') OR (ls.code_hash = $3 AND ls.hash_type = 'type')) ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"),
-                            &[int_list(&aids), bytes(c1.clone()), bytes(c2.clone())],
-                        )
-                        .await;
-                        let total = count_bound(
-                            &s,
-                            &format!("SELECT count(*) AS c FROM {table} co JOIN lock_scripts ls ON ls.id = co.lock_script_id WHERE co.address_id = ANY($1) AND ((ls.code_hash = $2 AND ls.hash_type = 'data1') OR (ls.code_hash = $3 AND ls.hash_type = 'type'))"),
-                            &[int_list(&aids), bytes(c1), bytes(c2)],
-                        )
-                        .await;
-                        (rows, total)
-                    }
-                    _ => (vec![], 0),
-                }
-            }
-            "deployment" => {
-                let rows = all_bound(
-                    &s,
-                    &format!("SELECT co.* FROM {table} co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"),
-                    &[int_list(&aids)],
-                )
-                .await;
-                let total = count_bound(
-                    &s,
-                    &format!("SELECT count(*) AS c FROM {table} co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1)"),
-                    &[int_list(&aids)],
-                )
-                .await;
-                (rows, total)
-            }
-            _ => (vec![], 0),
-        }
-    } else if let Some(bs) = bound_status {
-        let bs_int: i64 = match bs.as_str() {
-            "bound" => 0,
-            "unbound" => 1,
-            "binding" => 2,
-            "normal" => 3,
-            _ => -1,
-        };
-        let rows = all_bound(
-            &s,
-            &format!("SELECT co.* FROM {table} co JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id WHERE bv.address_id = ANY($1) AND bv.status = $2 ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"),
-            &[int_list(&aids), int(bs_int)],
-        )
-        .await;
-        let total = count_bound(
-            &s,
-            &format!("SELECT count(*) AS c FROM {table} co JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id WHERE bv.address_id = ANY($1) AND bv.status = $2"),
-            &[int_list(&aids), int(bs_int)],
-        )
-        .await;
-        (rows, total)
+    let (rows, total) = if !live {
+        // Deployed cells: Contract.joins(:deployed_cell_output).where(cell_outputs: { address_id: aids })
+        let list_sql = format!(
+            "SELECT co.* FROM cell_outputs co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
+        );
+        let cnt_sql = "SELECT count(*) AS c FROM cell_outputs co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1)";
+        let p1 = [int_list(&aids)];
+        let p2 = [int_list(&aids)];
+        tokio::join!(all_bound(&s, &list_sql, &p1), count_bound(&s, cnt_sql, &p2))
     } else {
-        let rows = all_bound(
-            &s,
-            &format!("SELECT co.* FROM {table} co WHERE co.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"),
-            &[int_list(&aids)],
-        )
-        .await;
-        let total = count_bound(
-            &s,
-            &format!("SELECT count(*) AS c FROM {table} co WHERE co.address_id = ANY($1)"),
-            &[int_list(&aids)],
-        )
-        .await;
-        (rows, total)
+        let bound_status = q.get("bound_status").filter(|x| !x.is_empty());
+        let tag = q.get("tag").filter(|x| !x.is_empty()).map(|x| x.as_str());
+        let mut joins = String::new();
+        let mut conds: Vec<String> = Vec::new();
+        let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+        let mut idx = 1usize;
+
+        if let Some(bs) = bound_status {
+            let bs_int: i64 = match bs.as_str() {
+                "bound" => 0,
+                "unbound" => 1,
+                "binding" => 2,
+                "normal" => 3,
+                _ => -1,
+            };
+            joins.push_str(" JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id");
+            conds.push(format!("bv.address_id = ANY(${idx})"));
+            params.push(int_list(&aids));
+            idx += 1;
+            conds.push(format!("bv.status = ${idx}"));
+            params.push(int(bs_int));
+            idx += 1;
+        } else {
+            conds.push(format!("co.address_id = ANY(${idx})"));
+            params.push(int_list(&aids));
+            idx += 1;
+        }
+
+        let mut empty_short_circuit = false;
+        if let Some(tag_val) = tag {
+            match tag_val {
+                "fiber" => {
+                    if let Some(ch) = s.cfg.fiber_funding_code_hash.as_deref().and_then(hex_bytes) {
+                        joins.push_str(" JOIN lock_scripts ls ON ls.id = co.lock_script_id");
+                        conds.push(format!("ls.code_hash = ${idx}"));
+                        params.push(bytes(ch));
+                    } else {
+                        empty_short_circuit = true;
+                    }
+                }
+                "multisig" => {
+                    let m1 = s.cfg.multisig_code_hash.as_deref().and_then(hex_bytes);
+                    let m2 = s
+                        .cfg
+                        .secp_multisig_cell_type_hash
+                        .as_deref()
+                        .and_then(hex_bytes);
+                    match (m1, m2) {
+                        (Some(c1), Some(c2)) => {
+                            joins.push_str(" JOIN lock_scripts ls ON ls.id = co.lock_script_id");
+                            conds.push(format!(
+                                "((ls.code_hash = ${idx} AND ls.hash_type = 'data1') OR (ls.code_hash = ${} AND ls.hash_type = 'type'))",
+                                idx + 1
+                            ));
+                            params.push(bytes(c1));
+                            params.push(bytes(c2));
+                        }
+                        _ => empty_short_circuit = true,
+                    }
+                }
+                "deployment" => {
+                    joins.push_str(" JOIN contracts ct ON ct.deployed_cell_output_id = co.id");
+                }
+                _ => empty_short_circuit = true,
+            }
+        }
+
+        if empty_short_circuit {
+            (vec![], 0)
+        } else {
+            let where_sql = conds.join(" AND ");
+            let list_sql = format!(
+                "SELECT co.* FROM {table} co{joins} WHERE {where_sql} ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
+            );
+            let cnt_sql = format!("SELECT count(*) AS c FROM {table} co{joins} WHERE {where_sql}");
+            tokio::join!(
+                all_bound(&s, &list_sql, &params),
+                count_bound(&s, &cnt_sql, &params),
+            )
+        }
     };
 
     let row_refs: Vec<&Map<String, Value>> = rows.iter().collect();
@@ -2628,15 +2828,10 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
             )
         })
         .collect();
-    let resp = json(v1_list(items, "cell_output", meta_v1(page, per, total)));
-    if live {
-        with_cache_control(
-            resp,
-            "max-age=60, public, must-revalidate, stale-while-revalidate=10",
-        )
-    } else {
-        resp
-    }
+    with_cache_control(
+        json(v1_list(items, "cell_output", meta_v1(page, per, total))),
+        CC,
+    )
 }
 async fn address_txs_csv(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let a = match find_address(&s, &id).await {
@@ -2691,70 +2886,38 @@ async fn address_txs_csv(State(s): State<AppState>, Path(id): Path<String>) -> R
 }
 
 async fn cell_script_show(s: &AppState, id: &str, kind: &str) -> Response {
+    let is_input = kind.starts_with("in_");
     let Ok(cid) = id.parse::<i64>() else {
         return e(
-            1013,
+            if is_input { 1013 } else { 1015 },
             "URI parameters is invalid",
             "URI parameters should be a integer",
             422,
         );
     };
-    let (table, typ, notfound) = match kind {
+    let (typ, notfound) = match kind {
         "in_lock" => (
-            "cell_inputs",
             "lock_script",
-            (
-                1014,
-                "Cell Input Not Found",
-                "No cell input records found by given id",
-            ),
+            (1014, "Cell Input Not Found", "No cell input records found by given id"),
         ),
         "in_type" => (
-            "cell_inputs",
             "type_script",
-            (
-                1014,
-                "Cell Input Not Found",
-                "No cell input records found by given id",
-            ),
+            (1014, "Cell Input Not Found", "No cell input records found by given id"),
         ),
         "out_lock" => (
-            "cell_outputs",
             "lock_script",
-            (
-                1016,
-                "Cell Output Not Found",
-                "No cell output records found by given id",
-            ),
+            (1016, "Cell Output Not Found", "No cell output records found by given id"),
         ),
         _ => (
-            "cell_outputs",
             "type_script",
-            (
-                1016,
-                "Cell Output Not Found",
-                "No cell output records found by given id",
-            ),
+            (1016, "Cell Output Not Found", "No cell output records found by given id"),
         ),
     };
-    let _ = table;
-    let script_table = if typ == "lock_script" {
-        "lock_scripts"
-    } else {
-        "type_scripts"
-    };
-    let fk = if typ == "lock_script" {
-        "lock_script_id"
-    } else {
-        "type_script_id"
-    };
-    let co_id = if kind.starts_with("in_") {
-        match one_sql(
+    let co_id = if is_input {
+        match one_bound(
             s,
-            &format!(
-                "SELECT previous_cell_output_id FROM cell_inputs WHERE id = {} LIMIT 1",
-                cid
-            ),
+            "SELECT previous_cell_output_id FROM cell_inputs WHERE id = $1 LIMIT 1",
+            &[int(cid)],
         )
         .await
         {
@@ -2764,48 +2927,82 @@ async fn cell_script_show(s: &AppState, id: &str, kind: &str) -> Response {
     } else {
         cid.to_string()
     };
-    let co = one_sql(
+    let co = one_bound(
         s,
-        &format!(
-            "SELECT * FROM cell_outputs WHERE id = {} LIMIT 1",
-            co_id.parse::<i64>().unwrap_or(-1)
-        ),
+        "SELECT lock_script_id, type_script_id FROM cell_outputs WHERE id = $1 LIMIT 1",
+        &[int(co_id.parse::<i64>().unwrap_or(-1))],
     )
     .await;
     let Some(co) = co else {
         return e(notfound.0, notfound.1, notfound.2, 404);
     };
-    let sid = get_str(&co, fk);
-    let script = one_sql(
-        s,
-        &format!(
-            "SELECT * FROM {} WHERE id = {} LIMIT 1",
-            script_table,
-            sid.parse::<i64>().unwrap_or(-1)
-        ),
-    )
-    .await;
-    match script {
-        Some(r) => json(v1_data(&row_id(&r), typ, generic_v1_attrs(&r))),
-        None => e(notfound.0, notfound.1, notfound.2, 404),
+    if typ == "lock_script" {
+        let sid = get_str(&co, "lock_script_id");
+        let ls_val = lock_script_json(s, &co).await;
+        if ls_val.is_null() {
+            return e(notfound.0, notfound.1, notfound.2, 404);
+        }
+        return json(v1_data(&Value::String(sid), "lock_script", ls_val));
     }
+    let sid = get_str(&co, "type_script_id");
+    let Ok(ts_id) = sid.parse::<i64>() else {
+        return json(serde_json::json!({ "data": Value::Null }));
+    };
+    let Some(ts) = one_bound(
+        s,
+        "SELECT * FROM type_scripts WHERE id = $1 LIMIT 1",
+        &[int(ts_id)],
+    )
+    .await
+    else {
+        return json(serde_json::json!({ "data": Value::Null }));
+    };
+    let code_hash = get_str(&ts, "code_hash");
+    let hash_type = get_str(&ts, "hash_type");
+    let variants = hash_bytea_variants(&code_hash);
+    let verified_name = if hash_type == "type" {
+        one_bound(
+            s,
+            "SELECT c.name FROM contracts c JOIN cell_outputs_live co ON co.id = c.deployed_cell_output_id WHERE c.verified = true AND c.type_hash = ANY($1) LIMIT 1",
+            &[bytes_list(variants)],
+        )
+        .await
+    } else {
+        one_bound(
+            s,
+            "SELECT c.name FROM contracts c JOIN cell_outputs_live co ON co.id = c.deployed_cell_output_id WHERE c.verified = true AND c.data_hash = ANY($1) LIMIT 1",
+            &[bytes_list(variants)],
+        )
+        .await
+    }
+    .map(|c| c.get("name").cloned().unwrap_or(Value::Null))
+    .unwrap_or(Value::Null);
+    json(v1_data(
+        &row_id(&ts),
+        "type_script",
+        serde_json::json!({
+            "args": ts.get("args").cloned().unwrap_or(Value::Null),
+            "code_hash": ts.get("code_hash").cloned().unwrap_or(Value::Null),
+            "hash_type": ts.get("hash_type").cloned().unwrap_or(Value::Null),
+            "script_hash": ts.get("script_hash").cloned().unwrap_or(Value::Null),
+            "verified_script_name": verified_name,
+        }),
+    ))
 }
 async fn cell_data_show(s: &AppState, id: &str, is_input: bool) -> Response {
     let Ok(cid) = id.parse::<i64>() else {
         return e(
-            1013,
+            if is_input { 1013 } else { 1015 },
             "URI parameters is invalid",
             "URI parameters should be a integer",
             422,
         );
     };
     let co_id = if is_input {
-        match one_sql(
+        match one_bound(
             s,
-            &format!(
-                "SELECT previous_cell_output_id FROM cell_inputs WHERE id = {} LIMIT 1",
-                cid
-            ),
+            "SELECT previous_cell_output_id FROM cell_inputs WHERE id = $1 LIMIT 1",
+            &[int(cid)],
         )
         .await
         {
@@ -2827,23 +3024,20 @@ async fn cell_data_show(s: &AppState, id: &str, is_input: bool) -> Response {
     } else {
         cid.to_string()
     };
-    let co = one_sql(
+    let co = one_bound(
         s,
-        &format!(
-            "SELECT id, data_size FROM cell_outputs WHERE id = {} LIMIT 1",
-            co_id.parse::<i64>().unwrap_or(-1)
-        ),
+        "SELECT id, data_size FROM cell_outputs WHERE id = $1 LIMIT 1",
+        &[int(co_id.parse::<i64>().unwrap_or(-1))],
     )
     .await;
     let Some(co) = co else {
-        return e(
-            1016,
-            "Cell Output Not Found",
-            "No cell output records found by given id",
-            404,
-        );
+        return if is_input {
+            e(1014, "Cell Input Not Found", "No cell input records found by given id", 404)
+        } else {
+            e(1016, "Cell Output Not Found", "No cell output records found by given id", 404)
+        };
     };
-    if get_i64(&co, "data_size") > 64000 {
+    if !is_input && get_i64(&co, "data_size") > 64000 {
         return e(
             1022,
             "Output Data is Too Large",
@@ -2851,17 +3045,15 @@ async fn cell_data_show(s: &AppState, id: &str, is_input: bool) -> Response {
             400,
         );
     }
-    let data = one_sql(
+    let data = one_bound(
         s,
-        &format!(
-            "SELECT encode(data,'hex') AS data FROM cell_data WHERE cell_output_id = {} LIMIT 1",
-            co_id.parse::<i64>().unwrap_or(-1)
-        ),
+        "SELECT encode(data,'hex') AS data FROM cell_data WHERE cell_output_id = $1 LIMIT 1",
+        &[int(co_id.parse::<i64>().unwrap_or(-1))],
     )
     .await;
     let hexdata = data.map(|r| get_str(&r, "data")).unwrap_or_default();
     json(v1_data(
-        &Value::String(co_id.clone()),
+        &Value::String(co_id),
         "data",
         serde_json::json!({ "data": format!("0x{hexdata}") }),
     ))
@@ -2953,16 +3145,34 @@ async fn find_udt(s: &AppState, type_hash: &str) -> Option<Map<String, Value>> {
     .await
 }
 async fn udt_queries(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let key = q.get("q").cloned().unwrap_or_default();
-    if let Some(u) = find_udt(&s, &key).await {
-        return json(v1_data(&row_id(&u), "udt", udt_attrs(&u)));
-    }
-    e(
-        1018,
-        "No matching records found",
-        "No records found by given query key",
-        404,
+    let key = q.get("q").cloned().unwrap_or_default().to_lowercase();
+    let pat = format!("%{key}%");
+    let rows = all_bound(
+        &s,
+        "SELECT id, full_name, symbol, udt_type, type_hash, icon_file FROM udts WHERE LOWER(full_name) LIKE $1 OR LOWER(symbol) LIKE $1",
+        &[txt(&pat)],
     )
+    .await;
+    let items: Vec<(Value, Value)> = rows
+        .iter()
+        .map(|u| {
+            let ut = u
+                .get("udt_type")
+                .and_then(|v| enum_name("udt_type", v).or_else(|| Some(v.clone())))
+                .unwrap_or(Value::Null);
+            (
+                row_id(u),
+                serde_json::json!({
+                    "full_name": u.get("full_name").cloned().unwrap_or(Value::Null),
+                    "symbol": u.get("symbol").cloned().unwrap_or(Value::Null),
+                    "udt_type": ut,
+                    "type_hash": u.get("type_hash").cloned().unwrap_or(Value::Null),
+                    "icon_file": rewrite_udt_icon_file(u.get("icon_file")),
+                }),
+            )
+        })
+        .collect();
+    json(v1_list_no_meta(items, "udt"))
 }
 
 // ---------- statistics / nets / contracts ----------
@@ -3432,63 +3642,149 @@ async fn contract_txs(
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    let variants = hash_bytea_variants(&id);
-    let rows = all_bound(
-        &s,
-        &format!("SELECT t.* FROM ckb_transactions t JOIN cell_deps_out_points cdop ON cdop.tx_hash = t.tx_hash JOIN contracts c ON c.id = cdop.contract_cell_id WHERE c.type_hash = ANY($1) OR c.data_hash = ANY($1) ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per),
-        &[bytes_list(variants.clone())],
-    )
-    .await;
-    let total = count_bound(
-        &s,
-        "SELECT count(*) AS c FROM contracts c WHERE c.type_hash = ANY($1) OR c.data_hash = ANY($1)",
-        &[bytes_list(variants)],
-    )
-    .await;
-    txs_json(&s, rows, page, per, total).await
+    if id != "nervos_dao" {
+        return e(
+            1021,
+            "Contract Not Found",
+            "No contract records found by given contract name",
+            404,
+        );
+    }
+    const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=5";
+    let mut conds = vec![
+        "t.tags @> ARRAY['dao']::varchar[]".to_string(),
+        "t.tx_status = 2".to_string(),
+    ];
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut extra_join = String::new();
+    let mut idx = 1usize;
+    if let Some(txh) = q.get("tx_hash").filter(|v| !v.is_empty()) {
+        if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
+            return e(
+                1005,
+                "URI parameters is invalid",
+                "URI parameters should be a transaction hash",
+                422,
+            );
+        }
+        conds.push(format!("t.tx_hash = ANY(${idx})"));
+        params.push(bytes_list(hash_bytea_variants(txh)));
+        idx += 1;
+    }
+    if let Some(ah) = q.get("address_hash").filter(|v| !v.is_empty()) {
+        let a = match find_address(&s, ah).await {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
+        extra_join = " JOIN account_books ab ON ab.ckb_transaction_id = t.id".to_string();
+        conds.push(format!("ab.address_id = ${idx}"));
+        params.push(int(aid));
+    }
+    let where_sql = conds.join(" AND ");
+    let offset = (page - 1).max(0) * per;
+    let list_sql = format!(
+        "SELECT t.* FROM ckb_transactions t{extra_join} WHERE {where_sql} ORDER BY t.block_timestamp DESC NULLS LAST, t.id DESC LIMIT {per} OFFSET {offset}"
+    );
+    let cnt_sql = format!("SELECT count(*) AS c FROM ckb_transactions t{extra_join} WHERE {where_sql}");
+    let (rows, total) = tokio::join!(
+        all_bound(&s, &list_sql, &params),
+        count_bound(&s, &cnt_sql, &params),
+    );
+    with_cache_control(txs_json(&s, rows, page, per, total).await, CC)
 }
 async fn dao_contract_txs(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    Query(q): Query<Q>,
+    Query(_q): Query<Q>,
 ) -> Response {
-    let (page, per) = match pagination(&q) {
-        Ok(v) => v,
-        Err(e) => return err(e),
-    };
-    let rows = all(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN dao_events de ON de.ckb_transaction_id=t.id ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per)).await;
-    let _ = id;
-    txs_json(
-        &s,
-        rows,
-        page,
-        per,
-        count_sql(&s, "SELECT count(*) FROM dao_events").await,
-    )
-    .await
-}
-async fn dao_depositors(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let (page, per) = match pagination(&q) {
-        Ok(v) => v,
-        Err(e) => return err(e),
-    };
-    match page_rows(
-        &s,
-        "addresses",
-        "dao_deposit",
-        false,
-        page,
-        per,
-        "dao_deposit > 0",
-    )
-    .await
-    {
-        Ok((rows, total)) => {
-            let items = rows.iter().map(|r| (row_id(r), serde_json::json!({"address_hash": r.get("address_hash").cloned().unwrap_or(Value::Null), "dao_deposit": crate::http::get_str(r,"dao_deposit"), "average_deposit_time": crate::http::get_str(r,"average_deposit_time")}))).collect();
-            json(v1_list(items, "dao_depositor", meta_v1(page, per, total)))
-        }
-        Err(_) => err_empty_404(),
+    let valid_tx =
+        id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_tx {
+        return e(
+            1005,
+            "URI parameters is invalid",
+            "URI parameters should be a transaction hash",
+            422,
+        );
     }
+    let Ok(r) = find_tx(&s, &id).await else {
+        return e(
+            1006,
+            "Transaction Not Found",
+            "No transaction records found by given transaction hash",
+            404,
+        );
+    };
+    let txid: i64 = get_str(&r, "id").parse().unwrap_or(-1);
+    let has_dao_out = count_bound(
+        &s,
+        "SELECT count(*) AS c FROM cell_outputs WHERE ckb_transaction_id = $1 AND cell_type IN (1, 2)",
+        &[int(txid)],
+    )
+    .await;
+    let has_dao_in = if has_dao_out == 0 {
+        count_bound(
+            &s,
+            "SELECT count(*) AS c FROM cell_inputs ci JOIN cell_outputs co ON co.id = ci.previous_cell_output_id WHERE ci.ckb_transaction_id = $1 AND co.cell_type IN (1, 2)",
+            &[int(txid)],
+        )
+        .await
+    } else {
+        1
+    };
+    if has_dao_out == 0 && has_dao_in == 0 {
+        return e(
+            1006,
+            "Transaction Not Found",
+            "No transaction records found by given transaction hash",
+            404,
+        );
+    }
+    let ((wits, deps, hdeps), (is_rgb, is_btc, rgb_txid, rgb_step), (lt_ep, lt_gl, mt_ep, mt_gl)) = tokio::join!(
+        tx_detail_parts(&s, &r),
+        tx_rgb_flags(&s, &r),
+        tx_epoch_extras(&s, &r),
+    );
+    let attrs = tx_attrs(
+        &r,
+        true,
+        Value::Array(vec![]),
+        Value::Array(vec![]),
+        wits,
+        deps,
+        hdeps,
+        is_rgb,
+        is_btc,
+        rgb_txid,
+        rgb_step,
+        lt_ep,
+        lt_gl,
+        mt_ep,
+        mt_gl,
+    );
+    json(v1_data(&row_id(&r), "ckb_transaction", attrs))
+}
+async fn dao_depositors(State(s): State<AppState>, Query(_q): Query<Q>) -> Response {
+    let rows = all(
+        &s,
+        "SELECT id, address_hash, dao_deposit, average_deposit_time FROM addresses WHERE is_depositor = true AND dao_deposit > 0 ORDER BY dao_deposit DESC LIMIT 100",
+    )
+    .await;
+    let items = rows
+        .iter()
+        .map(|r| {
+            (
+                row_id(r),
+                serde_json::json!({
+                    "address_hash": r.get("address_hash").cloned().unwrap_or(Value::Null),
+                    "dao_deposit": crate::http::get_str(r, "dao_deposit"),
+                    "average_deposit_time": crate::http::get_str(r, "average_deposit_time"),
+                }),
+            )
+        })
+        .collect();
+    json(v1_list_no_meta(items, "dao_depositor"))
 }
 async fn dao_depositors_csv(State(s): State<AppState>) -> Response {
     let rows = all(&s, "SELECT address_hash, dao_deposit FROM addresses WHERE dao_deposit > 0 ORDER BY dao_deposit DESC LIMIT 50000").await;
@@ -3659,55 +3955,198 @@ async fn daily_stat(
         "public",
     )
 }
+const EPOCH_STAT_INDICATORS: &[&str] = &[
+    "difficulty",
+    "uncle_rate",
+    "hash_rate",
+    "epoch_time",
+    "epoch_length",
+    "updated_at",
+];
+
+fn ruby_truncate_bigdecimal_str(raw: &str, scale: i64) -> String {
+    use bigdecimal::BigDecimal;
+    use std::str::FromStr;
+    let Ok(bd) = BigDecimal::from_str(raw) else {
+        return raw.to_string();
+    };
+    let truncated = bd.with_scale_round(scale, bigdecimal::RoundingMode::Down);
+    let s = truncated.to_plain_string();
+    if let Some((whole, frac)) = s.split_once('.') {
+        let trimmed = frac.trim_end_matches('0');
+        if trimmed.is_empty() {
+            format!("{whole}.0")
+        } else {
+            format!("{whole}.{trimmed}")
+        }
+    } else {
+        format!("{s}.0")
+    }
+}
+
 async fn epoch_stat(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<Q>,
 ) -> Response {
-    let ind = q.get("indicator").cloned().unwrap_or_default();
-    let row = one_sql(
-        &s,
-        &format!(
-            "SELECT * FROM epoch_statistics WHERE epoch_number = {} LIMIT 1",
-            id.parse::<i64>().unwrap_or(-1)
-        ),
-    )
-    .await;
-    let Some(row) = row else {
+    let indicators: Vec<&str> = id.split('-').filter(|x| !x.is_empty()).collect();
+    if indicators.is_empty() || indicators.iter().any(|k| !EPOCH_STAT_INDICATORS.contains(k)) {
         return e(
-            1004,
-            "Epoch Statistic Not Found",
-            "No epoch statistic records found",
-            404,
+            1024,
+            "URI parameters is invalid",
+            "Given indicator name is invalid",
+            422,
         );
-    };
-    let mut a = Map::new();
-    a.insert("epoch_number".into(), Value::String(id.clone()));
-    for key in ind.split('-').filter(|x| !x.is_empty()) {
-        if let Some(v) = row.get(key) {
-            a.insert(key.to_string(), v.clone());
-        }
     }
-    a.insert("largest_block".into(), serde_json::json!({"number": row.get("largest_block_number").cloned().unwrap_or(Value::Null), "size": row.get("largest_block_size").cloned().unwrap_or(Value::Null)}));
-    a.insert("largest_tx".into(), serde_json::json!({"tx_hash": row.get("largest_tx_hash").cloned().unwrap_or(Value::Null), "bytes": row.get("largest_tx_bytes").cloned().unwrap_or(Value::Null)}));
-    a.insert(
-        "created_at_unixtimestamp".into(),
-        Value::String(epoch_secs(&row, "updated_at")),
-    );
+    let limit_opt = q
+        .get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&n| n > 0);
+    let mut rows = if let Some(lim) = limit_opt {
+        let mut r = all(
+            &s,
+            &format!("SELECT * FROM epoch_statistics ORDER BY epoch_number DESC LIMIT {lim}"),
+        )
+        .await;
+        r.reverse();
+        r
+    } else {
+        all(&s, "SELECT * FROM epoch_statistics ORDER BY epoch_number ASC").await
+    };
+    let items: Vec<(Value, Value)> = rows
+        .drain(..)
+        .map(|row| {
+            let mut a = Map::new();
+            a.insert("epoch_number".into(), Value::String(get_str(&row, "epoch_number")));
+            for &ind in &indicators {
+                match ind {
+                    "updated_at" => {}
+                    "uncle_rate" => {
+                        a.insert(
+                            "uncle_rate".into(),
+                            Value::String(ruby_truncate_bigdecimal_str(
+                                &get_str(&row, "uncle_rate"),
+                                5,
+                            )),
+                        );
+                    }
+                    "epoch_length" => {
+                        a.insert("epoch_length".into(), Value::String(get_str(&row, "epoch_length")));
+                    }
+                    other => {
+                        a.insert(
+                            other.to_string(),
+                            row.get(other).cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                }
+            }
+            a.insert(
+                "largest_block".into(),
+                serde_json::json!({
+                    "number": row.get("largest_block_number").cloned().unwrap_or(Value::Null),
+                    "size": row.get("largest_block_size").cloned().unwrap_or(Value::Null),
+                }),
+            );
+            a.insert(
+                "largest_tx".into(),
+                serde_json::json!({
+                    "tx_hash": row.get("largest_tx_hash").cloned().unwrap_or(Value::Null),
+                    "bytes": row.get("largest_tx_bytes").cloned().unwrap_or(Value::Null),
+                }),
+            );
+            a.insert(
+                "created_at_unixtimestamp".into(),
+                Value::String(epoch_secs(&row, "updated_at")),
+            );
+            (row_id(&row), Value::Object(a))
+        })
+        .collect();
     with_cache_control(
-        json(v1_data(&row_id(&row), "epoch_statistic", Value::Object(a))),
+        json(v1_list_no_meta(items, "epoch_statistic")),
         "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600",
     )
 }
+
+const DIST_INDICATORS: &[&str] = &[
+    "address_balance_distribution",
+    "block_time_distribution",
+    "epoch_time_distribution",
+    "epoch_length_distribution",
+    "average_block_time",
+    "nodes_distribution",
+    "miner_address_distribution",
+    "updated_at",
+];
+
 async fn distribution(
     State(s): State<AppState>,
-    Path(_id): Path<String>,
-    Query(q): Query<Q>,
+    Path(id): Path<String>,
+    Query(_q): Query<Q>,
 ) -> Response {
-    let ind = q.get("indicator").cloned().unwrap_or_default();
+    const CC: &str = "max-age=3600, public, stale-while-revalidate=600, stale-if-error=3600";
+    let parts: Vec<&str> = id.split('-').filter(|x| !x.is_empty()).collect();
+    let mut miner_checkpoint: Option<Option<i64>> = None;
+    let mut valid_keys: Vec<&str> = Vec::new();
+    let mut miner_count = 0usize;
+    for &p in &parts {
+        if DIST_INDICATORS.contains(&p) {
+            if p == "miner_address_distribution" {
+                miner_count += 1;
+                miner_checkpoint = Some(Some(7));
+            }
+            valid_keys.push(p);
+        } else if let Some(rest) = p.strip_prefix("miner_address_distribution") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                miner_count += 1;
+                let cp = rest.parse::<i64>().ok().filter(|&n| n == 7 || n == 90);
+                miner_checkpoint = Some(cp);
+                valid_keys.push("miner_address_distribution");
+            } else {
+                return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
+            }
+        } else {
+            return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
+        }
+    }
+    if valid_keys.is_empty() || miner_count > 1 {
+        return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
+    }
+
+    let now_ts = chrono::Utc::now().timestamp();
+    if id == "average_block_time" {
+        let rows = all(
+            &s,
+            "SELECT timestamp, avg_block_time_daily, avg_block_time_weekly FROM rolling_avg_block_time ORDER BY timestamp ASC",
+        )
+        .await;
+        let arr: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "timestamp": get_i64(r, "timestamp"),
+                    "avg_block_time_daily": get_str(r, "avg_block_time_daily"),
+                    "avg_block_time_weekly": get_str(r, "avg_block_time_weekly"),
+                })
+            })
+            .collect();
+        return with_cache_control(
+            json(serde_json::json!({
+                "data": {
+                    "id": now_ts,
+                    "type": "distribution_data",
+                    "attributes": {
+                        "average_block_time": arr,
+                    }
+                }
+            })),
+            CC,
+        );
+    }
+
     let row = one_sql(
         &s,
-        "SELECT * FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1",
+        "SELECT * FROM daily_statistics ORDER BY created_at_unixtimestamp DESC NULLS LAST LIMIT 1",
     )
     .await
     .unwrap_or_default();
@@ -3716,62 +4155,106 @@ async fn distribution(
         "created_at_unixtimestamp".into(),
         Value::String(get_str(&row, "created_at_unixtimestamp")),
     );
-    for key in ind.split('-').filter(|x| !x.is_empty()) {
-        let base = key;
-        if base == "miner_address_distribution" {
-            let checkpoint: i64 = match q.get("checkpoint").and_then(|v| v.parse::<i64>().ok()) {
-                Some(90) => 90,
-                _ => 7,
-            };
-            let cache_key = format!("miner_address_distribution:{checkpoint}");
-            let dist_val = if let Some(cached) = s.cache_get(&cache_key).await {
-                serde_json::from_str::<Value>(&cached).unwrap_or_else(|_| Value::Array(vec![]))
-            } else {
-                let cutoff_ms =
-                    chrono::Utc::now().timestamp_millis() - checkpoint * 86_400 * 1000;
-                let rows = all_bound(
-                    &s,
-                    "SELECT miner_hash, count(*) AS c FROM blocks WHERE timestamp >= $1 AND miner_hash IS NOT NULL GROUP BY miner_hash ORDER BY c DESC",
-                    &[int(cutoff_ms)],
-                )
-                .await;
-                let val = if rows.is_empty() {
-                    Value::Array(vec![])
-                } else {
-                    let cut_off = ((rows.len() as f64) * 0.7).floor() as usize;
-                    let mut m = Map::new();
-                    for r in rows.iter().take(cut_off + 1) {
-                        m.insert(get_str(r, "miner_hash"), Value::String(get_str(r, "c")));
+    for key in valid_keys {
+        match key {
+            "updated_at" => {}
+            "miner_address_distribution" => {
+                let dist_val = match miner_checkpoint.flatten() {
+                    None => Value::Null,
+                    Some(checkpoint) => {
+                        let cache_key = format!("miner_address_distribution:{checkpoint}");
+                        if let Some(cached) = s.cache_get(&cache_key).await {
+                            serde_json::from_str::<Value>(&cached)
+                                .unwrap_or_else(|_| Value::Array(vec![]))
+                        } else {
+                            let cutoff_ms =
+                                chrono::Utc::now().timestamp_millis() - checkpoint * 86_400 * 1000;
+                            let rows = all_bound(
+                                &s,
+                                "SELECT miner_hash, count(*) AS c FROM blocks WHERE timestamp >= $1 AND miner_hash IS NOT NULL GROUP BY miner_hash ORDER BY c DESC",
+                                &[int(cutoff_ms)],
+                            )
+                            .await;
+                            let val = if rows.is_empty() {
+                                Value::Array(vec![])
+                            } else {
+                                let cut_off = ((rows.len() as f64) * 0.7).floor() as usize;
+                                let mut m = Map::new();
+                                for r in rows.iter().take(cut_off + 1) {
+                                    m.insert(get_str(r, "miner_hash"), Value::String(get_str(r, "c")));
+                                }
+                                let tail: Vec<i64> = rows
+                                    .iter()
+                                    .skip(cut_off + 1)
+                                    .map(|r| get_i64(r, "c"))
+                                    .collect();
+                                let other_str = if tail.is_empty() {
+                                    String::new()
+                                } else {
+                                    tail.iter().sum::<i64>().to_string()
+                                };
+                                m.insert("other".into(), Value::String(other_str));
+                                Value::Object(m)
+                            };
+                            s.cache_put(&cache_key, &val.to_string(), 86_400).await;
+                            val
+                        }
                     }
-                    let other_sum: i64 = rows
-                        .iter()
-                        .skip(cut_off + 1)
-                        .map(|r| get_i64(r, "c"))
-                        .sum();
-                    m.insert("other".into(), Value::String(other_sum.to_string()));
-                    Value::Object(m)
                 };
-                s.cache_put(&cache_key, &val.to_string(), 86_400).await;
-                val
-            };
-            a.insert(base.to_string(), dist_val);
-        } else if let Some(v) = row.get(base) {
-            // jsonb columns come back as strings in our row mapping; try parse to nested string arrays (legacy maps &:to_s)
-            let parsed: Value = match v {
-                Value::String(st) => serde_json::from_str(st).unwrap_or(Value::String(st.clone())),
-                other => other.clone(),
-            };
-            let stringified = fn_stringify(&parsed);
-            a.insert(base.to_string(), stringified);
+                a.insert("miner_address_distribution".into(), dist_val);
+            }
+            "address_balance_distribution"
+            | "block_time_distribution"
+            | "epoch_time_distribution"
+            | "epoch_length_distribution" => {
+                let raw = row.get(key).cloned().unwrap_or(Value::Null);
+                let parsed = match raw {
+                    Value::Null => Value::Array(vec![]),
+                    Value::String(st) => {
+                        serde_json::from_str(&st).unwrap_or(Value::Array(vec![]))
+                    }
+                    other => other,
+                };
+                a.insert(key.to_string(), fn_stringify(&parsed));
+            }
+            "nodes_distribution" => {
+                let mut val = row.get("nodes_distribution").cloned().unwrap_or(Value::Null);
+                if val.is_null() {
+                    if let Some(fb) = one_sql(
+                        &s,
+                        "SELECT nodes_distribution FROM daily_statistics WHERE nodes_distribution IS NOT NULL ORDER BY created_at_unixtimestamp DESC NULLS LAST LIMIT 1",
+                    )
+                    .await
+                    {
+                        val = fb.get("nodes_distribution").cloned().unwrap_or(Value::Null);
+                    }
+                }
+                let parsed = match val {
+                    Value::Null => Value::Array(vec![]),
+                    Value::String(st) => serde_json::from_str(&st).unwrap_or(Value::Array(vec![])),
+                    other => other,
+                };
+                a.insert("nodes_distribution".into(), parsed);
+            }
+            "average_block_time" => {
+                let val = row.get("average_block_time").cloned().unwrap_or(Value::Null);
+                let parsed = match val {
+                    Value::Null => Value::Array(vec![]),
+                    Value::String(st) => serde_json::from_str(&st).unwrap_or(Value::Array(vec![])),
+                    other => other,
+                };
+                a.insert("average_block_time".into(), parsed);
+            }
+            _ => {}
         }
     }
     with_cache_control(
         json(v1_data(
-            &Value::String("1".into()),
+            &Value::String(now_ts.to_string()),
             "distribution_data",
             Value::Object(a),
         )),
-        "max-age=3600, public, stale-while-revalidate=600, stale-if-error=3600",
+        CC,
     )
 }
 fn fn_stringify(v: &Value) -> Value {
@@ -3911,50 +4394,66 @@ async fn local_node_info(s: &AppState) -> Value {
 
 async fn monetary(
     State(s): State<AppState>,
-    Path(_id): Path<String>,
-    Query(q): Query<Q>,
+    Path(id): Path<String>,
+    Query(_q): Query<Q>,
 ) -> Response {
-    let ind = q.get("indicator").cloned().unwrap_or_default();
+    let parts: Vec<&str> = id.split('-').filter(|x| !x.is_empty()).collect();
+    if parts.is_empty() {
+        return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
+    }
     let mut a = Map::new();
-    for raw_key in ind.split('-').filter(|x| !x.is_empty()) {
-        let digits: String = raw_key
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let base = raw_key.trim_end_matches(&digits);
-        let year: usize = digits
-            .parse()
-            .unwrap_or(if base == "nominal_apc" { 20 } else { 50 });
-        let series: Vec<String> = match base {
-            "nominal_apc" => nominal_apc_series(year),
-            "nominal_inflation_rate" => nominal_inflation_series(year),
-            "real_inflation_rate" => {
-                let nom = nominal_inflation_series(year);
-                let apc = nominal_apc_series(year);
-                nom.iter()
-                    .zip(apc.iter())
-                    .map(|(n, a2)| {
-                        let nv: f64 = n.parse().unwrap_or(0.0);
-                        let av: f64 = a2.parse().unwrap_or(0.0);
-                        trunc8(nv - av)
-                    })
-                    .collect()
+    let mut apc_count = 0usize;
+    for raw_key in parts {
+        if raw_key == "nominal_inflation_rate" {
+            let series = nominal_inflation_series(50);
+            a.insert(
+                "nominal_inflation_rate".into(),
+                Value::Array(series.into_iter().map(Value::String).collect()),
+            );
+        } else if raw_key == "real_inflation_rate" {
+            let nom = nominal_inflation_series(50);
+            let apc = nominal_apc_series(50);
+            let series: Vec<Value> = nom
+                .iter()
+                .zip(apc.iter())
+                .map(|(n, a2)| {
+                    let nv: f64 = n.parse().unwrap_or(0.0);
+                    let av: f64 = a2.parse().unwrap_or(0.0);
+                    Value::String(trunc8(nv - av))
+                })
+                .collect();
+            a.insert("real_inflation_rate".into(), Value::Array(series));
+        } else if raw_key == "nominal_apc" {
+            apc_count += 1;
+            let series = nominal_apc_series(20);
+            a.insert(
+                "nominal_apc".into(),
+                Value::Array(series.into_iter().map(Value::String).collect()),
+            );
+        } else if let Some(rest) = raw_key.strip_prefix("nominal_apc") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                apc_count += 1;
+                let year: usize = rest.parse().unwrap_or(20);
+                let series = nominal_apc_series(year);
+                a.insert(
+                    "nominal_apc".into(),
+                    Value::Array(series.into_iter().map(Value::String).collect()),
+                );
+            } else {
+                return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
             }
-            _ => continue,
-        };
-        a.insert(
-            base.to_string(),
-            Value::Array(series.into_iter().map(Value::String).collect()),
-        );
+        } else {
+            return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
+        }
+    }
+    if apc_count > 1 {
+        return e(1024, "URI parameters is invalid", "Given indicator name is invalid", 422);
     }
     let _ = &s;
+    let now_ts = chrono::Utc::now().timestamp();
     with_cache_control(
         json(v1_data(
-            &Value::String("1".into()),
+            &Value::String(now_ts.to_string()),
             "monetary_data",
             Value::Object(a),
         )),
@@ -4068,8 +4567,9 @@ async fn market_index(State(s): State<AppState>) -> Response {
     )
 }
 async fn market_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    const CC: &str = "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600";
     if !["total_supply", "circulating_supply"].contains(&id.as_str()) {
-        return (axum::http::StatusCode::NO_CONTENT).into_response();
+        return with_cache_control((axum::http::StatusCode::NO_CONTENT).into_response(), CC);
     }
     let v = if let Some((total_supply, circulating_supply)) = compute_market_data(&s).await {
         if id == "total_supply" {
@@ -4088,10 +4588,7 @@ async fn market_show(State(s): State<AppState>, Path(id): Path<String>) -> Respo
         .unwrap_or_default();
         row.get("v").cloned().unwrap_or(Value::Null)
     };
-    with_cache_control(
-        json(v),
-        "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600",
-    )
+    with_cache_control(json(v), CC)
 }
 async fn external_stats(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     if id != "tip_block_number" {
@@ -4104,31 +4601,258 @@ async fn external_stats(State(s): State<AppState>, Path(id): Path<String>) -> Re
 }
 
 // ---------- UDT family ----------
+const XUDT_VALID_TAGS: &[&str] = &[
+    "invalid",
+    "suspicious",
+    "out-of-length-range",
+    "rgb++",
+    "layer-1-asset",
+    "supply-limited",
+    "utility",
+    "layer-2-asset",
+    "supply-unlimited",
+];
+
+async fn enrich_udt_attrs(s: &AppState, r: &Map<String, Value>) -> Value {
+    let mut attrs = udt_attrs(r);
+    let uid: i64 = get_str(r, "id").parse().unwrap_or(-1);
+    let utype = crate::shaping::enum_name("udt_type", r.get("udt_type").unwrap_or(&Value::Null))
+        .and_then(|v| v.as_str().map(|x| x.to_string()))
+        .unwrap_or_default();
+    let published = r.get("published") == Some(&Value::Bool(true));
+
+    // Holders count from udt_holder_allocations sum(ckb_holder_count + btc_holder_count)
+    if uid >= 0 {
+        if let Some(hc) = one_bound(
+            s,
+            "SELECT COALESCE(SUM(COALESCE(ckb_holder_count, 0) + COALESCE(btc_holder_count, 0)), 0)::bigint::text AS total FROM udt_holder_allocations WHERE udt_id = $1",
+            &[int(uid)],
+        )
+        .await
+        {
+            if let Value::Object(ref mut mm) = attrs {
+                mm.insert("holders_count".into(), Value::String(get_str(&hc, "total")));
+            }
+        }
+    }
+
+    // xudt_tags for published xudt / xudt_compatible
+    if published && matches!(utype.as_str(), "xudt" | "xudt_compatible") && uid >= 0 {
+        let tags = one_bound(
+            s,
+            "SELECT tags FROM xudt_tags WHERE udt_id = $1 LIMIT 1",
+            &[int(uid)],
+        )
+        .await
+        .and_then(|x| x.get("tags").cloned())
+        .unwrap_or(Value::Null);
+        if let Value::Object(ref mut mm) = attrs {
+            mm.insert("xudt_tags".into(), tags);
+        }
+    }
+
+    // omiga_inscription 7 extra fields
+    if utype == "omiga_inscription" && uid >= 0 {
+        let info = one_bound(
+            s,
+            "SELECT mint_status, mint_limit, expected_supply, args, type_hash, pre_udt_hash, is_repeated_symbol FROM omiga_inscription_infos WHERE udt_id = $1 LIMIT 1",
+            &[int(uid)],
+        )
+        .await;
+        if let Value::Object(ref mut mm) = attrs {
+            let ms = info
+                .as_ref()
+                .and_then(|i| i.get("mint_status"))
+                .and_then(|v| enum_name("mint_status", v).or_else(|| Some(v.clone())))
+                .unwrap_or(Value::Null);
+            let fmt_bd = |col: &str| {
+                info.as_ref()
+                    .map(|i| ruby_bigdecimal_diff_str(&get_str(i, col), "0"))
+                    .unwrap_or_default()
+            };
+            mm.insert("mint_status".into(), ms);
+            mm.insert("mint_limit".into(), Value::String(fmt_bd("mint_limit")));
+            mm.insert(
+                "expected_supply".into(),
+                Value::String(fmt_bd("expected_supply")),
+            );
+            mm.insert(
+                "inscription_info_id".into(),
+                info.as_ref()
+                    .and_then(|i| i.get("args"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            mm.insert(
+                "info_type_hash".into(),
+                info.as_ref()
+                    .and_then(|i| i.get("type_hash"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            mm.insert(
+                "pre_udt_hash".into(),
+                info.as_ref()
+                    .and_then(|i| i.get("pre_udt_hash"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+            mm.insert(
+                "is_repeated_symbol".into(),
+                info.as_ref()
+                    .and_then(|i| i.get("is_repeated_symbol"))
+                    .cloned()
+                    .unwrap_or(Value::Bool(false)),
+            );
+        }
+    }
+
+    // ssri_contract_outpoint for ssri UDTs (code_hash stored as ASCII "0x..." bytes in ssri_contracts)
+    if utype == "ssri" {
+        let code_hash = get_str(r, "code_hash");
+        let ht = get_str(r, "hash_type");
+        let mut outpoint = Value::Null;
+        if !code_hash.is_empty() {
+            let variants = hash_bytea_variants(&code_hash);
+            if let Some(sc) = one_bound(
+                s,
+                "SELECT sc.contract_id, ct.deployed_cell_output_id FROM ssri_contracts sc JOIN contracts ct ON ct.id = sc.contract_id WHERE sc.code_hash = ANY($1) AND sc.hash_type = $2 LIMIT 1",
+                &[bytes_list(variants), txt(&ht)],
+            )
+            .await
+            {
+                let cell_id: i64 = get_str(&sc, "deployed_cell_output_id").parse().unwrap_or(-1);
+                if let Some(cell) = one_bound(
+                    s,
+                    "SELECT tx_hash, cell_index FROM cell_outputs WHERE id = $1 LIMIT 1",
+                    &[int(cell_id)],
+                )
+                .await
+                {
+                    outpoint = serde_json::json!({
+                        "tx_hash": cell.get("tx_hash").cloned().unwrap_or(Value::Null),
+                        "cell_index": cell.get("cell_index").cloned().unwrap_or(Value::Null),
+                    });
+                }
+            }
+        }
+        if let Value::Object(ref mut mm) = attrs {
+            mm.insert("ssri_contract_outpoint".into(), outpoint);
+        }
+    }
+    attrs
+}
+
 async fn udt_list(s: AppState, q: Q, kind: &str) -> Response {
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    let where_c = match kind {
-        "sudt" => "published = true AND udt_type = 0",
-        "xudt" => "published = true AND udt_type IN (5,6)",
-        "omiga" => "udt_type = 4",
-        _ => "published = true",
-    };
-    match page_rows(&s, "udts", "id", false, page, per, where_c).await {
-        Ok((rows, total)) => {
-            let items = rows.iter().map(|r| (row_id(r), udt_attrs(r))).collect();
-            with_cache_control(
-                json(v1_list(items, "udt", meta_v1(page, per, total))),
-                "max-age=60, public",
-            )
+    let mut joins = String::new();
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut idx = 1usize;
+
+    match kind {
+        "sudt" => {
+            conds.push("u.udt_type = 0".to_string());
         }
-        Err(_) => err_empty_404(),
+        "xudt" => {
+            if q.get("type").map(|v| !v.is_empty()).unwrap_or(false) {
+                conds.push("u.udt_type = 6".to_string());
+            } else {
+                conds.push("u.udt_type IN (5, 6)".to_string());
+            }
+            if let Some(sym) = q.get("symbol").filter(|v| !v.is_empty()) {
+                conds.push(format!("LOWER(u.symbol) = ${idx}"));
+                params.push(txt(&sym.to_lowercase()));
+                idx += 1;
+            }
+        }
+        "omiga" => {
+            joins.push_str(" JOIN omiga_inscription_infos oii ON oii.udt_id = u.id");
+            conds.push("u.udt_type = 4".to_string());
+            conds.push(
+                "NOT (oii.mint_status = 1 AND oii.udt_hash IN (SELECT pre_udt_hash FROM omiga_inscription_infos WHERE pre_udt_hash IS NOT NULL))"
+                    .to_string(),
+            );
+        }
+        _ => {
+            // fungible_tokens: sudt(0), xudt(5), xudt_compatible(6), ssri(8)
+            conds.push("u.published = true".to_string());
+            conds.push("u.udt_type IN (0, 5, 6, 8)".to_string());
+        }
+    }
+    let _ = idx;
+
+    if matches!(kind, "xudt" | "all") {
+        if let Some(raw_tags) = q.get("tags").filter(|v| !v.is_empty()) {
+            let valid: Vec<&str> = raw_tags
+                .split(',')
+                .filter_map(|t| XUDT_VALID_TAGS.iter().copied().find(|&v| v == t))
+                .collect();
+            if !valid.is_empty() {
+                joins.push_str(" JOIN xudt_tags xt ON xt.udt_id = u.id");
+                let arr = valid
+                    .iter()
+                    .map(|t| format!("'{t}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let is_union = q.get("union").map(|v| !v.is_empty()).unwrap_or(false);
+                if is_union {
+                    conds.push(format!("xt.tags && ARRAY[{arr}]::varchar[]"));
+                } else {
+                    conds.push(format!("xt.tags @> ARRAY[{arr}]::varchar[]"));
+                }
+            }
+        }
+    }
+
+    let sort_raw = q.get("sort").map(|x| x.as_str()).unwrap_or("id.desc");
+    let (sort_key, order_opt) = match sort_raw.split_once('.') {
+        Some((k, o)) => (k, Some(o)),
+        None => (sort_raw, None),
+    };
+    let sort_col = match sort_key {
+        "created_time" => "u.block_timestamp",
+        "transactions" => "u.h24_ckb_transactions_count",
+        "addresses_count" => "u.addresses_count",
+        "mint_status" if kind == "omiga" => "oii.mint_status",
+        _ => "u.id",
+    };
+    let sort_dir = match order_opt {
+        Some(o) if o.eq_ignore_ascii_case("desc") => "DESC",
+        _ => "ASC",
+    };
+
+    let where_sql = conds.join(" AND ");
+    let offset = (page - 1).max(0) * per;
+    let list_sql = format!(
+        "SELECT u.* FROM udts u{joins} WHERE {where_sql} ORDER BY {sort_col} {sort_dir}, u.full_name ASC, u.id ASC LIMIT {per} OFFSET {offset}"
+    );
+    let cnt_sql = format!("SELECT count(*) AS c FROM udts u{joins} WHERE {where_sql}");
+    let (rows, total) = tokio::join!(
+        all_bound(&s, &list_sql, &params),
+        count_bound(&s, &cnt_sql, &params),
+    );
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        items.push((row_id(r), enrich_udt_attrs(&s, r).await));
+    }
+    let resp = json(v1_list(items, "udt", meta_v1(page, per, total)));
+    match kind {
+        "sudt" => with_cache_control(
+            resp,
+            "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600",
+        ),
+        "omiga" => resp,
+        _ => with_cache_control(resp, "max-age=60, public"),
     }
 }
-async fn udt_show_h(s: AppState, id: String, kind: &str) -> Response {
-    let _ = kind;
-    if !id.starts_with("0x") {
+async fn udt_show_h(s: AppState, id: String, kind: &str, q: Q) -> Response {
+    let valid_hex =
+        id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_hex {
         return e(
             1025,
             "URI parameters is invalid",
@@ -4136,43 +4860,29 @@ async fn udt_show_h(s: AppState, id: String, kind: &str) -> Response {
             422,
         );
     }
-    match find_udt(&s, &id).await {
+    let row = if kind == "omiga" {
+        let is_closed = q.get("status").map(|v| v.as_str()) == Some("closed");
+        if is_closed {
+            one_bound(
+                &s,
+                "SELECT u.* FROM udts u JOIN omiga_inscription_infos oii ON oii.udt_id = u.id WHERE oii.type_hash = ANY($1) AND oii.mint_status = 1 ORDER BY u.block_timestamp DESC LIMIT 1",
+                &[bytes_list(hash_bytea_variants(&id))],
+            )
+            .await
+        } else {
+            one_bound(
+                &s,
+                "SELECT u.* FROM udts u LEFT JOIN omiga_inscription_infos oii ON oii.udt_id = u.id WHERE u.type_hash = $1 OR oii.type_hash = ANY($2) ORDER BY u.block_timestamp DESC LIMIT 1",
+                &[txt(&id), bytes_list(hash_bytea_variants(&id))],
+            )
+            .await
+        }
+    } else {
+        find_udt(&s, &id).await
+    };
+    match row {
         Some(r) => {
-            let mut attrs = udt_attrs(&r);
-            // SSRI outpoint is DB-derived in Rails (Udt#ssri_contract_outpoint); SsriIndexer RPC is worker-only.
-            if crate::shaping::enum_name("udt_type", r.get("udt_type").unwrap_or(&Value::Null))
-                .map(|v| v.as_str() == Some("ssri"))
-                .unwrap_or(false)
-            {
-                let code_hash = get_str(&r, "code_hash");
-                let ht = get_str(&r, "hash_type");
-                if let Some(raw_code) = hex_bytes(&code_hash) {
-                    if let Some(sc) = one_bound(
-                        &s,
-                        "SELECT sc.contract_id, ct.deployed_cell_output_id FROM ssri_contracts sc JOIN contracts ct ON ct.id = sc.contract_id WHERE sc.code_hash = $1 AND sc.hash_type = $2 LIMIT 1",
-                        &[bytes(raw_code), txt(&ht)],
-                    )
-                    .await
-                    {
-                        let cell_id: i64 =
-                            get_str(&sc, "deployed_cell_output_id").parse().unwrap_or(-1);
-                        if let Some(cell) = one_bound(
-                            &s,
-                            "SELECT tx_hash, cell_index FROM cell_outputs WHERE id = $1 LIMIT 1",
-                            &[int(cell_id)],
-                        )
-                        .await
-                        {
-                            if let Value::Object(ref mut mm) = attrs {
-                                mm.insert(
-                                    "ssri_contract_outpoint".into(),
-                                    serde_json::json!({"tx_hash": cell.get("tx_hash").cloned().unwrap_or(Value::Null), "cell_index": cell.get("cell_index").cloned().unwrap_or(Value::Null)}),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            let attrs = enrich_udt_attrs(&s, &r).await;
             json(v1_data(&row_id(&r), "udt", attrs))
         }
         None => udt_err(),
@@ -4270,13 +4980,43 @@ async fn udt_holder_alloc(State(s): State<AppState>, Path(id): Path<String>) -> 
     let Some(u) = find_udt(&s, &id).await else {
         return udt_err();
     };
-    let uid = get_str(&u, "id");
-    let rows = all(&s, &format!("SELECT c.name, encode(c.code_hash,'hex') AS code_hash_hex, c.data_hash, c.hash_type, uha.ckb_holder_count FROM udt_holder_allocations uha JOIN contracts c ON c.id = uha.contract_id WHERE uha.udt_id = {} AND uha.contract_id IS NOT NULL", uid.parse::<i64>().unwrap_or(-1))).await;
-    let btc = one_sql(&s, &format!("SELECT btc_holder_count FROM udt_holder_allocations WHERE udt_id = {} AND contract_id IS NULL LIMIT 1", uid.parse::<i64>().unwrap_or(-1))).await;
-    let lock_hashes: Vec<Value> = rows.iter().map(|r| serde_json::json!({"name": r.get("name").cloned().unwrap_or(Value::Null), "code_hash": format!("0x{}", get_str(r,"code_hash_hex")), "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null), "holder_count": r.get("ckb_holder_count").cloned().unwrap_or(Value::Null)})).collect();
-    json(
-        serde_json::json!({"btc_holder_count": btc.and_then(|r| r.get("btc_holder_count").cloned()).unwrap_or(serde_json::json!(0)), "lock_hashes": lock_hashes}),
+    let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
+    let rows = all_bound(
+        &s,
+        "SELECT c.name, c.type_hash, c.data_hash, c.hash_type, uha.ckb_holder_count FROM udt_holder_allocations uha JOIN contracts c ON c.id = uha.contract_id WHERE uha.udt_id = $1 AND uha.contract_id IS NOT NULL",
+        &[int(uid)],
     )
+    .await;
+    let btc = one_bound(
+        &s,
+        "SELECT btc_holder_count FROM udt_holder_allocations WHERE udt_id = $1 AND contract_id IS NULL LIMIT 1",
+        &[int(uid)],
+    )
+    .await;
+    let lock_hashes: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let th = get_str(r, "type_hash");
+            let (code_hash, hash_type) = if !th.is_empty() {
+                (Value::String(th), Value::String("type".into()))
+            } else {
+                (
+                    r.get("data_hash").cloned().unwrap_or(Value::Null),
+                    r.get("hash_type").cloned().unwrap_or(Value::Null),
+                )
+            };
+            serde_json::json!({
+                "name": r.get("name").cloned().unwrap_or(Value::Null),
+                "code_hash": code_hash,
+                "hash_type": hash_type,
+                "holder_count": r.get("ckb_holder_count").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    json(serde_json::json!({
+        "btc_holder_count": btc.and_then(|r| r.get("btc_holder_count").cloned()).unwrap_or(serde_json::json!(0)),
+        "lock_hashes": lock_hashes,
+    }))
 }
 async fn udt_csv_generic(s: AppState, id: String, filename: &str) -> Response {
     if find_udt(&s, &id).await.is_none() {
@@ -4414,14 +5154,64 @@ async fn udt_txs_show(
     Path(id): Path<String>,
     Query(q): Query<Q>,
 ) -> Response {
+    const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=5";
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
-        Err(e) => return err(e),
+        Err(e) => return with_cache_control(err(e), CC),
     };
-    let hex = id.strip_prefix("0x").unwrap_or(&id);
-    let rows = all_bound(&s, &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1 ORDER BY t.id DESC LIMIT {} OFFSET {}", per, (page-1).max(0)*per), &[txt(&format!("0x{hex}"))]).await;
-    let total = count_bound(&s, "SELECT count(*) AS c FROM udt_transactions ut JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1", &[txt(&format!("0x{hex}"))]).await;
-    txs_json(&s, rows, page, per, total).await
+    let valid_hex =
+        id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_hex {
+        return with_cache_control(
+            e(1025, "URI parameters is invalid", "URI parameters should be a type hash", 422),
+            CC,
+        );
+    }
+    let Some(u) = find_udt(&s, &id).await else {
+        return with_cache_control(udt_err(), CC);
+    };
+    let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
+    let mut conds = vec!["ut.udt_id = $1".to_string(), "t.tx_status = 2".to_string()];
+    let mut params: Vec<ckb_explorer_core::db::Bound> = vec![int(uid)];
+    let mut extra_join = String::new();
+    let mut distinct = "";
+    let mut idx = 2usize;
+
+    if let Some(txh) = q.get("tx_hash").filter(|v| !v.is_empty()) {
+        if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
+            return with_cache_control(
+                e(1005, "URI parameters is invalid", "URI parameters should be a transaction hash", 422),
+                CC,
+            );
+        }
+        conds.push(format!("t.tx_hash = ANY(${idx})"));
+        params.push(bytes_list(hash_bytea_variants(txh)));
+        idx += 1;
+    }
+    if let Some(ah) = q.get("address_hash").filter(|v| !v.is_empty()) {
+        let a = match find_address(&s, ah).await {
+            Ok(a) => a,
+            Err(r) => return with_cache_control(r, CC),
+        };
+        let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
+        extra_join = " JOIN account_books ab ON ab.ckb_transaction_id = t.id".to_string();
+        conds.push(format!("ab.address_id = ${idx}"));
+        params.push(int(aid));
+        distinct = "DISTINCT ";
+    }
+    let where_sql = conds.join(" AND ");
+    let offset = (page - 1).max(0) * per;
+    let list_sql = format!(
+        "SELECT {distinct}t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id{extra_join} WHERE {where_sql} ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"
+    );
+    let cnt_sql = format!(
+        "SELECT count({distinct}t.id) AS c FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id{extra_join} WHERE {where_sql}"
+    );
+    let (rows, total) = tokio::join!(
+        all_bound(&s, &list_sql, &params),
+        count_bound(&s, &cnt_sql, &params),
+    );
+    with_cache_control(txs_json(&s, rows, page, per, total).await, CC)
 }
 async fn udt_verification_update(
     State(s): State<AppState>,
@@ -4561,17 +5351,33 @@ async fn all_list(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
 async fn omiga_list(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     udt_list(s, q, "omiga").await
 }
-async fn sudt_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    udt_show_h(s, id, "sudt").await
+async fn sudt_show(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    udt_show_h(s, id, "sudt", q).await
 }
-async fn xudt_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    udt_show_h(s, id, "xudt").await
+async fn xudt_show(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    udt_show_h(s, id, "xudt", q).await
 }
-async fn all_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    udt_show_h(s, id, "all").await
+async fn all_show(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    udt_show_h(s, id, "all", q).await
 }
-async fn omiga_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    udt_show_h(s, id, "omiga").await
+async fn omiga_show(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    udt_show_h(s, id, "omiga", q).await
 }
 async fn sudt_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     udt_csv_generic(

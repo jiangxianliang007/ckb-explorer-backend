@@ -222,7 +222,7 @@ async fn all_routes_against_seeded_pg() {
         "/api/v1/blocks/download_csv".into(),
         "/api/v1/transactions?page=1&page_size=10".into(),
         format!("/api/v1/transactions/{TX_HASH}"),
-        "/api/v1/block_transactions/1".into(),
+        format!("/api/v1/block_transactions/{BLOCK_HASH}"),
         format!("/api/v1/addresses/{LOCK_HASH}"),
         format!("/api/v1/address_transactions/{LOCK_HASH}"),
         format!("/api/v1/address_transactions/{LOCK_HASH}/download_csv"),
@@ -246,14 +246,13 @@ async fn all_routes_against_seeded_pg() {
         "/api/v1/nets/version".into(),
         "/api/v1/contracts/nervos_dao".into(),
         "/api/v1/contract_transactions/download_csv".into(),
-        format!("/api/v1/contract_transactions/{TYPE_HASH}"),
-        "/api/v1/dao_contract_transactions/1".into(),
+        "/api/v1/contract_transactions/nervos_dao".into(),
         "/api/v1/dao_depositors".into(),
         "/api/v1/dao_depositors/download_csv".into(),
         "/api/v1/daily_statistics/avg_hash_rate".into(),
-        "/api/v1/epoch_statistics/0?indicator=difficulty".into(),
-        "/api/v1/distribution_data/1?indicator=address_balance_distribution-average_block_time-miner_address_distribution".into(),
-        "/api/v1/monetary_data/1?indicator=nominal_apc20-nominal_inflation_rate-real_inflation_rate".into(),
+        "/api/v1/epoch_statistics/difficulty".into(),
+        "/api/v1/distribution_data/address_balance_distribution-average_block_time-miner_address_distribution".into(),
+        "/api/v1/monetary_data/nominal_apc20-nominal_inflation_rate-real_inflation_rate".into(),
         "/api/v1/udts?page=1&page_size=10".into(),
         format!("/api/v1/udts/{TYPE_HASH}"),
         format!("/api/v1/udts/{TYPE_HASH}/holder_allocation"),
@@ -371,7 +370,7 @@ async fn all_routes_against_seeded_pg() {
         "/api/v2/nft/cota/transactions?page=1&page_size=10".into(),
         format!("/api/v2/nft/cota/issuers/{SEED_ADDR}"),
         format!("/api/v2/nft/cota/issuers/{SEED_ADDR}/minted"),
-        "/api/v2/dao_events?page=1&page_size=10".into(),
+        format!("/api/v2/dao_events?address={SEED_ADDR}&page=1&page_size=10"),
         "/api/v2/scripts?page=1&page_size=10".into(),
         format!("/api/v2/scripts/general_info?code_hash={TYPE_HASH}&hash_type=type"),
         format!("/api/v2/scripts/ckb_transactions?code_hash={TYPE_HASH}&hash_type=type&page=1&page_size=10"),
@@ -401,7 +400,7 @@ async fn all_routes_against_seeded_pg() {
         "/api/v2/fiber/graph_nodes/node-seed-1/transactions?page=1&page_size=10".into(),
         "/api/v2/fiber/graph_channels?page=1&page_size=10".into(),
         "/api/v2/fiber/statistics".into(),
-        "/api/v2/fiber/statistics/1".into(),
+        "/api/v2/fiber/statistics/total_nodes".into(),
     ];
     for uri in &v2_gets {
         let (s, body) = status_and_text(&app, v2("GET", uri, None, None)).await;
@@ -620,14 +619,26 @@ async fn all_routes_against_seeded_pg() {
                 .borrow_mut()
                 .push("address special_address should be absent for non-special".into());
         }
-        if attrs["udt_accounts"]
+        if attrs.get("udt_accounts").is_some() {
+            failures
+                .borrow_mut()
+                .push(format!("lock_hash should omit udt_accounts (LockHashSerializer): {body}"));
+        }
+        let (_s2, body2) = status_and_text(
+            &app,
+            v1("GET", &format!("/api/v1/addresses/{SEED_ADDR}"), None),
+        )
+        .await;
+        let v2: serde_json::Value = serde_json::from_str(&body2).unwrap_or(serde_json::Value::Null);
+        let attrs2 = &v2["data"][0]["attributes"];
+        if attrs2["udt_accounts"]
             .as_array()
             .map(|a| a.is_empty())
             .unwrap_or(true)
         {
             failures
                 .borrow_mut()
-                .push(format!("address udt_accounts empty: {body}"));
+                .push(format!("address udt_accounts empty: {body2}"));
         }
     }
     {
@@ -635,7 +646,7 @@ async fn all_routes_against_seeded_pg() {
             &app,
             v1(
                 "GET",
-                "/api/v1/monetary_data/1?indicator=nominal_apc20",
+                "/api/v1/monetary_data/nominal_apc20",
                 None,
             ),
         )

@@ -17,6 +17,53 @@ fn sfield(m: &Map<String, Value>, k: &str) -> Value {
         Some(v) => v.clone(),
     }
 }
+fn sfield_or_empty(m: &Map<String, Value>, k: &str) -> Value {
+    match m.get(k) {
+        Some(Value::String(x)) => Value::String(x.clone()),
+        Some(Value::Number(n)) => Value::String(n.to_string()),
+        Some(Value::Null) | None => Value::String(String::new()),
+        Some(v) => v.clone(),
+    }
+}
+
+/// Rewrite legacy OSS icon hosts to `images.nftbox.me` (matches Rails `Udt#icon_file`).
+pub fn rewrite_udt_icon_file(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::String(s)) => {
+            if s.contains("oss.jinse.cc") {
+                Value::String(s.replace("oss.jinse.cc", "images.nftbox.me"))
+            } else if s.contains("goldenlegend.oss-cn-hangzhou.aliyuncs.com") {
+                Value::String(
+                    s.replace("goldenlegend.oss-cn-hangzhou.aliyuncs.com", "images.nftbox.me"),
+                )
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Some(other) => other.clone(),
+        None => Value::Null,
+    }
+}
+
+/// Mask email matching Rails `UdtSerializer` (`sub(/\A(..)(.*)@(.*)(..)\z/)`).
+fn mask_udt_email(v: Option<&Value>) -> Value {
+    let Some(Value::String(email)) = v else {
+        return Value::Null;
+    };
+    let Some((local, domain)) = email.split_once('@') else {
+        return Value::String(email.clone());
+    };
+    let lchars: Vec<char> = local.chars().collect();
+    let dchars: Vec<char> = domain.chars().collect();
+    if lchars.len() < 2 || dchars.len() < 2 {
+        return Value::String(email.clone());
+    }
+    let head: String = lchars[..2].iter().collect();
+    let lstars = "*".repeat(lchars.len() - 2);
+    let dstars = "*".repeat(dchars.len() - 2);
+    let tail: String = dchars[dchars.len() - 2..].iter().collect();
+    Value::String(format!("{head}{lstars}@{dstars}{tail}"))
+}
 fn add_big(a: &Map<String, Value>, x: &str, y: &str) -> String {
     let p = |k: &str| get_str(a, k).parse::<i128>().unwrap_or(0);
     (p(x) + p(y)).to_string()
@@ -172,7 +219,7 @@ pub fn tx_attrs(
         "block_timestamp",
         "version",
     ] {
-        a.insert(k.into(), sfield(m, k));
+        a.insert(k.into(), sfield_or_empty(m, k));
     }
     if detail {
         a.insert("witnesses".into(), witnesses);
@@ -246,8 +293,8 @@ pub fn tx_preview_attrs(
     serde_json::json!({
         "is_cellbase": m.get("is_cellbase").cloned().unwrap_or(Value::Bool(false)),
         "transaction_hash": m.get("tx_hash").cloned().unwrap_or(Value::Null),
-        "block_number": sfield(m, "block_number"),
-        "block_timestamp": sfield(m, "block_timestamp"),
+        "block_number": sfield_or_empty(m, "block_number"),
+        "block_timestamp": sfield_or_empty(m, "block_timestamp"),
         "display_inputs_count": display_inputs_count,
         "display_outputs_count": display_outputs_count,
         "display_inputs": display_inputs,
@@ -324,27 +371,48 @@ pub fn udt_attrs(m: &Map<String, Value>) -> Value {
         &[
             "symbol",
             "full_name",
-            "icon_file",
             "published",
             "description",
             "type_hash",
-            "type_script",
             "issuer_address",
             "udt_type",
             "operator_website",
         ],
     );
+    a.insert("icon_file".into(), rewrite_udt_icon_file(m.get("icon_file")));
     if let Some(v) = m.get("udt_type").cloned() {
         if let Some(mapped) = enum_name("udt_type", &v) {
             a.insert("udt_type".into(), mapped);
         }
     }
-    a.insert("email".into(), Value::Null);
-    a.insert("total_amount".into(), sfield(m, "total_amount"));
-    a.insert("addresses_count".into(), sfield(m, "addresses_count"));
-    a.insert("decimal".into(), sfield(m, "decimal"));
-    a.insert("block_timestamp".into(), sfield(m, "block_timestamp"));
-    a.insert("holders_count".into(), sfield(m, "addresses_count"));
+    let published = m.get("published") == Some(&Value::Bool(true));
+    let type_script = if published && m.get("code_hash").is_some() {
+        serde_json::json!({
+            "args": m.get("args").cloned().unwrap_or(Value::Null),
+            "code_hash": m.get("code_hash").cloned().unwrap_or(Value::Null),
+            "hash_type": m.get("hash_type").cloned().unwrap_or(Value::Null),
+        })
+    } else {
+        m.get("type_script").cloned().unwrap_or(Value::Null)
+    };
+    a.insert("type_script".into(), type_script);
+    a.insert("email".into(), mask_udt_email(m.get("email")));
+    a.insert("total_amount".into(), sfield_or_empty(m, "total_amount"));
+    a.insert("addresses_count".into(), sfield_or_empty(m, "addresses_count"));
+    a.insert("decimal".into(), sfield_or_empty(m, "decimal"));
+    a.insert("created_at".into(), sfield_or_empty(m, "block_timestamp"));
+    a.insert(
+        "h24_ckb_transactions_count".into(),
+        sfield_or_empty(m, "h24_ckb_transactions_count"),
+    );
+    a.insert(
+        "holders_count".into(),
+        if m.contains_key("holders_count") {
+            sfield_or_empty(m, "holders_count")
+        } else {
+            sfield_or_empty(m, "addresses_count")
+        },
+    );
     Value::Object(a)
 }
 
@@ -406,6 +474,7 @@ pub fn enum_name(col: &str, v: &Value) -> Option<Value> {
         "transfer_step" => ["isomorphic", "unlock"].get(n as usize),
         "leap_direction" => ["in", "withinBTC", "leapoutBTC"].get(n as usize),
         "bitcoin_vout_status" => ["bound", "unbound", "binding", "normal"].get(n as usize),
+        "dep_type" => ["code", "dep_group"].get(n as usize),
         _ => None,
     }?;
     Some(Value::String((*name).to_string()))
@@ -457,8 +526,8 @@ pub fn generic_v2(m: &Map<String, Value>) -> Value {
 pub fn tx_list_attrs(m: &Map<String, Value>) -> Value {
     serde_json::json!({
         "transaction_hash": m.get("tx_hash").cloned().unwrap_or(Value::Null),
-        "block_number": sfield(m, "block_number"),
-        "block_timestamp": sfield(m, "block_timestamp"),
+        "block_number": sfield_or_empty(m, "block_number"),
+        "block_timestamp": sfield_or_empty(m, "block_timestamp"),
         "capacity_involved": sfield(m, "capacity_involved"),
         "live_cell_changes": sfield(m, "live_cell_changes"),
     })

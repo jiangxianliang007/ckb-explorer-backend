@@ -212,6 +212,6 @@ async fn pg_portfolio_flow() {
     let r = app.clone().oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let v = j(r).await;
-    assert_eq!(v["data"]["portfolio_statistic"]["capacity"], "10000000000");
-    assert_eq!(v["data"]["portfolio_statistic"]["dao_compensation"], "1100");
+    assert_eq!(v["data"]["balance"], "10000000000");
+    assert_eq!(v["data"]["dao_compensation"], "1100");
 }

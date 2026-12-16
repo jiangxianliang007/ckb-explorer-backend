@@ -34,6 +34,10 @@ const ASCII_HEX_OR_BIN_BYTEA_COLS: &[&str] = &[
     "data_hash",
     "type_hash",
     "pre_udt_hash",
+    "code_hash",
+    "tx_hash",
+    "block_hash",
+    "data",
 ];
 
 pub fn soft_delete_clause(table: &str, existing_where: &str) -> String {
@@ -118,12 +122,20 @@ pub fn decode_bytea_col(name: &str, b: &[u8]) -> Value {
             Err(_) => Value::String(format!("0x{}", hex::encode(b))),
         };
     }
-    if ASCII_HEX_OR_BIN_BYTEA_COLS.contains(&name)
-        && b.starts_with(b"0x")
-        && b.iter().all(|c| c.is_ascii_graphic())
-    {
-        if let Ok(s) = std::str::from_utf8(b) {
-            return Value::String(s.to_string());
+    if ASCII_HEX_OR_BIN_BYTEA_COLS.contains(&name) {
+        if b.len() >= 2 && b.starts_with(b"0x") && b[2..].iter().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(s) = std::str::from_utf8(b) {
+                return Value::String(s.to_string());
+            }
+        }
+        // Bitcoin tx_hash / block_hash / OP_RETURN data are stored as unprefixed ASCII hex in Rails.
+        if matches!(name, "tx_hash" | "block_hash")
+            && b.len() == 64
+            && b.iter().all(|c| c.is_ascii_hexdigit())
+        {
+            if let Ok(s) = std::str::from_utf8(b) {
+                return Value::String(s.to_string());
+            }
         }
     }
     Value::String(format!("0x{}", hex::encode(b)))
@@ -188,13 +200,13 @@ pub fn row_to_map(row: &sqlx::postgres::PgRow) -> Map<String, Value> {
                 Ok(None) => Value::Null,
                 Err(_) => Value::Null,
             }
-        } else if tn.contains("TEXT")
-            || tn == "VARCHAR"
-            || tn == "CHAR"
-            || tn == "BPCHAR"
-            || tn == "JSON"
-            || tn == "JSONB"
-        {
+        } else if tn == "JSON" || tn == "JSONB" {
+            match row.try_get::<Option<Value>, _>(name) {
+                Ok(Some(x)) => x,
+                Ok(None) => Value::Null,
+                Err(_) => Value::Null,
+            }
+        } else if tn.contains("TEXT") || tn == "VARCHAR" || tn == "CHAR" || tn == "BPCHAR" {
             match row.try_get::<Option<String>, _>(name) {
                 Ok(Some(x)) => Value::String(x),
                 Ok(None) => Value::Null,
@@ -406,6 +418,15 @@ mod tests {
         assert_eq!(
             decode_bytea_col("block_hash", &raw_hash),
             Value::String(ascii_hash.to_string())
+        );
+        assert_eq!(
+            decode_bytea_col("code_hash", ascii_hash.as_bytes()),
+            Value::String(ascii_hash.to_string())
+        );
+        let btc_txid = "21fdb26d8724e10d3ff65d0cccc41127eff592947278b9dae5854365b3a8f51f";
+        assert_eq!(
+            decode_bytea_col("tx_hash", btc_txid.as_bytes()),
+            Value::String(btc_txid.to_string())
         );
     }
 

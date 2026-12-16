@@ -114,7 +114,7 @@ pub fn pagination(q: &Q) -> Result<(i64, i64), ApiError> {
                 400,
             )
         })?
-        .unwrap_or(25);
+        .unwrap_or(10);
     if page < 1 {
         return Err(ApiError::new(
             "Page Param Invalid",
@@ -123,7 +123,7 @@ pub fn pagination(q: &Q) -> Result<(i64, i64), ApiError> {
             400,
         ));
     }
-    if !(1..=100).contains(&per) {
+    if per < 1 {
         return Err(ApiError::new(
             "Page Size Param Invalid",
             "Params page size should be a integer",
@@ -131,6 +131,8 @@ pub fn pagination(q: &Q) -> Result<(i64, i64), ApiError> {
             400,
         ));
     }
+    // Rails Kaminari clamps page_size > 100 via max_paginates_per instead of returning 400.
+    let per = per.min(100);
     Ok((page, per))
 }
 
