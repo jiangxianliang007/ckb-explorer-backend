@@ -5177,6 +5177,12 @@ async fn udt_update(
             400,
         );
     }
+    if let Err(msg) = validate_udt_icon_file_size(
+        body.get("icon_file").and_then(|v| v.as_str()),
+        &get_str(&row, "icon_file"),
+    ) {
+        return e(1030, "UDT info parameters invalid", msg, 400);
+    }
     if let Some(p) = &s.pool {
         for (col, key) in [
             ("symbol", "symbol"),
@@ -5709,9 +5715,26 @@ pub fn v1_skip_router() -> Router<AppState> {
         .route("/external/stats/{id}", get(external_stats))
 }
 
+const MAX_UDT_ICON_FILE_BYTES: usize = 128 * 1024;
+
+fn validate_udt_icon_file_size(
+    new_icon: Option<&str>,
+    existing_icon: &str,
+) -> Result<(), &'static str> {
+    if let Some(icon) = new_icon {
+        if !icon.is_empty() && icon != existing_icon && icon.len() > MAX_UDT_ICON_FILE_BYTES {
+            return Err("Validation failed: Icon file is too large (maximum is 128 KB)");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{dao_estimated_apc, decimal_diff_str, shannons_to_ckb_str};
+    use super::{
+        dao_estimated_apc, decimal_diff_str, shannons_to_ckb_str, validate_udt_icon_file_size,
+        MAX_UDT_ICON_FILE_BYTES,
+    };
 
     #[test]
     fn computes_dao_apc_and_market_data_formatting() {
@@ -5726,5 +5749,24 @@ mod tests {
             "50094734869.34246764"
         );
         assert_eq!(shannons_to_ckb_str(100_000_000), "1");
+    }
+
+    #[test]
+    fn validates_udt_icon_file_size_limit() {
+        let exact = "a".repeat(MAX_UDT_ICON_FILE_BYTES);
+        let too_large = "a".repeat(MAX_UDT_ICON_FILE_BYTES + 1);
+        let legacy_large = "b".repeat(MAX_UDT_ICON_FILE_BYTES + 100);
+
+        assert!(validate_udt_icon_file_size(None, "").is_ok());
+        assert!(validate_udt_icon_file_size(Some(""), "").is_ok());
+        assert!(validate_udt_icon_file_size(Some(&exact), "").is_ok());
+        assert_eq!(
+            validate_udt_icon_file_size(Some(&too_large), ""),
+            Err("Validation failed: Icon file is too large (maximum is 128 KB)")
+        );
+        // Existing oversized icon left unchanged when editing other fields
+        assert!(validate_udt_icon_file_size(Some(&legacy_large), &legacy_large).is_ok());
+        assert!(validate_udt_icon_file_size(None, &legacy_large).is_ok());
+        assert!(validate_udt_icon_file_size(Some(&too_large), &legacy_large).is_err());
     }
 }

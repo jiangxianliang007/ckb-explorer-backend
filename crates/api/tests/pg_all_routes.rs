@@ -312,6 +312,23 @@ async fn all_routes_against_seeded_pg() {
         )
         .await;
         check("PUT udts", s, StatusCode::OK, &body);
+
+        let oversized = serde_json::json!({
+            "token": "123456",
+            "icon_file": "a".repeat(128 * 1024 + 1),
+        })
+        .to_string();
+        let (s, body) = status_and_text(
+            &app,
+            v1("PUT", &format!("/api/v1/udts/{TYPE_HASH}"), Some(&oversized)),
+        )
+        .await;
+        check("PUT udts oversized icon_file", s, StatusCode::BAD_REQUEST, &body);
+        if !body.contains("\"code\":1030") || !body.contains("maximum is 128 KB") {
+            failures
+                .borrow_mut()
+                .push(format!("PUT udts oversized icon_file unexpected body: {body}"));
+        }
     }
     {
         let (s, body) = status_and_text(
