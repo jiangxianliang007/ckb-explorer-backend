@@ -401,21 +401,6 @@ pub fn parse_token_id_numeric(raw: &str) -> Option<String> {
     }
 }
 
-fn token_collection_item(m: &Map<String, Value>) -> Value {
-    pickv(
-        m,
-        &[
-            "standard",
-            "name",
-            "description",
-            "icon_url",
-            "symbol",
-            "sn",
-            "tags",
-        ],
-    )
-}
-
 fn type_script_as_json(r: &Map<String, Value>) -> Value {
     serde_json::json!({
         "args": r.get("args").cloned().unwrap_or(Value::Null),
@@ -1425,19 +1410,109 @@ async fn stats_contract_dist(State(s): State<AppState>, Query(q): Query<Q>) -> R
 }
 
 // ---------- NFT / CoTA ----------
-async fn nft_collections(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let (page, per) = match pagination(&q) {
-        Ok(v) => v,
-        Err(e) => return err(e),
-    };
-    match page_rows(&s, "token_collections", "id", false, page, per, "").await {
-        Ok((rows, total)) => json(v2_list(
-            rows.iter().map(token_collection_item).collect(),
-            total,
-            per,
-        )),
-        Err(_) => notfound(),
+const TOKEN_COLLECTION_VALID_TAGS: &[&str] = &[
+    "invalid",
+    "suspicious",
+    "out-of-length-range",
+    "rgb++",
+    "layer-1-asset",
+    "layer-2-asset",
+    "supply-limited",
+];
+
+async fn nft_collections(
+    State(s): State<AppState>,
+    RawQuery(rq): RawQuery,
+    Query(q): Query<Q>,
+) -> Response {
+    let page: i64 = q
+        .get("page")
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let per: i64 = q
+        .get("items")
+        .or_else(|| q.get("page_size"))
+        .or_else(|| q.get("per_page"))
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| (1..=100).contains(&n))
+        .unwrap_or(20);
+
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut next_idx = 1usize;
+
+    if let Some(t) = q.get("type").filter(|v| !v.is_empty()) {
+        conds.push(format!("standard = ${next_idx}"));
+        params.push(txt(t));
+        next_idx += 1;
     }
+    if let Some(raw_tags) = q.get("tags").filter(|v| !v.is_empty()) {
+        let valid: Vec<&str> = raw_tags
+            .split(',')
+            .filter_map(|t| TOKEN_COLLECTION_VALID_TAGS.iter().copied().find(|&v| v == t))
+            .collect();
+        let is_union = q.get("union").map(|v| !v.is_empty()).unwrap_or(false);
+        if is_union {
+            if !valid.is_empty() {
+                let arr = valid
+                    .iter()
+                    .map(|t| format!("'{t}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conds.push(format!("tags && ARRAY[{arr}]::varchar[]"));
+            }
+        } else {
+            let arr = valid
+                .iter()
+                .map(|t| format!("'{t}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            conds.push(format!("tags @> ARRAY[{arr}]::varchar[]"));
+        }
+    }
+    let _ = next_idx;
+
+    let sort_raw = q.get("sort").map(|s| s.as_str()).unwrap_or("id.desc");
+    let (sort_key, order_opt) = match sort_raw.split_once('.') {
+        Some((k, o)) => (k, Some(o)),
+        None => (sort_raw, None),
+    };
+    let sort_col = match sort_key {
+        "transactions" => "h24_ckb_transactions_count",
+        "holder" => "holders_count",
+        "minted" => "items_count",
+        "timestamp" => "block_timestamp",
+        _ => "id",
+    };
+    let sort_dir = match order_opt {
+        Some(o) if o.eq_ignore_ascii_case("desc") => "DESC",
+        _ => "ASC",
+    };
+
+    let where_sql = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    let offset = (page - 1).max(0) * per;
+    let list_sql = format!(
+        "SELECT * FROM token_collections{where_sql} ORDER BY {sort_col} {sort_dir}, block_timestamp DESC LIMIT {per} OFFSET {offset}"
+    );
+    let cnt_sql = format!("SELECT count(*) AS c FROM token_collections{where_sql}");
+    let (rows, total) = tokio::join!(
+        all_bound(&s, &list_sql, &params),
+        count_bound(&s, &cnt_sql, &params),
+    );
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        items.push(token_collection_as_json(&s, r).await);
+    }
+    let in_count = items.len() as i64;
+    json(serde_json::json!({
+        "data": items,
+        "pagination": pagy_metadata_json("/api/v2/nft/collections", rq.as_deref(), &q, total, page, per, in_count),
+    }))
 }
 async fn nft_collection_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     match find_token_collection(&s, &id).await {
@@ -1475,38 +1550,148 @@ fn pagy_series(page: i64, pages: i64) -> Vec<Value> {
     if pages <= 0 {
         return vec![];
     }
-    let mut out: Vec<Value> = Vec::new();
-    let push_page = |out: &mut Vec<Value>, p: i64| {
-        if p == page {
-            out.push(Value::String(p.to_string()));
-        } else {
-            out.push(Value::Number(p.into()));
+    let last = pages;
+    let size = [1i64, 4, 4, 1];
+    let mut series: Vec<Value> = Vec::new();
+    if size.iter().sum::<i64>() >= last {
+        for p in 1..=last {
+            series.push(Value::Number(p.into()));
         }
+    } else {
+        let left_gap_start = 1 + size[0];
+        let mut left_gap_end = page - size[1] - 1;
+        let mut right_gap_start = page + size[2] + 1;
+        let right_gap_end = last - size[3];
+        if left_gap_end > right_gap_end {
+            left_gap_end = right_gap_end;
+        }
+        if left_gap_start > right_gap_start {
+            right_gap_start = left_gap_start;
+        }
+        let mut start = 1i64;
+        if left_gap_end - left_gap_start > 0 {
+            for p in start..left_gap_start {
+                series.push(Value::Number(p.into()));
+            }
+            series.push(Value::String("gap".into()));
+            start = left_gap_end + 1;
+        }
+        if right_gap_end - right_gap_start > 0 {
+            for p in start..right_gap_start {
+                series.push(Value::Number(p.into()));
+            }
+            series.push(Value::String("gap".into()));
+            start = right_gap_end + 1;
+        }
+        for p in start..=last {
+            series.push(Value::Number(p.into()));
+        }
+    }
+    for v in &mut series {
+        if v.as_i64() == Some(page) {
+            *v = Value::String(page.to_string());
+            break;
+        }
+    }
+    series
+}
+
+fn pagy_metadata_json(
+    base_path: &str,
+    raw_query: Option<&str>,
+    q: &Q,
+    total: i64,
+    page: i64,
+    per: i64,
+    in_count: i64,
+) -> Value {
+    let offset = (page - 1).max(0) * per;
+    let pages = if total == 0 {
+        1
+    } else {
+        (total + per - 1) / per
     };
-    if pages <= 10 {
-        for p in 1..=pages {
-            push_page(&mut out, p);
-        }
-        return out;
-    }
-    let start_w = (page - 4).max(1);
-    let end_w = (page + 4).min(pages);
-    if start_w > 1 {
-        push_page(&mut out, 1);
-        if start_w > 2 {
-            out.push(Value::String("gap".into()));
-        }
-    }
-    for p in start_w..=end_w {
-        push_page(&mut out, p);
-    }
-    if end_w < pages {
-        if end_w < pages - 1 {
-            out.push(Value::String("gap".into()));
-        }
-        push_page(&mut out, pages);
-    }
-    out
+    let from = if in_count == 0 { 0 } else { offset + 1 };
+    let to = if in_count == 0 { 0 } else { offset + in_count };
+    let prev = if page > 1 && page <= pages {
+        Value::Number((page - 1).into())
+    } else {
+        Value::Null
+    };
+    let next = if page < pages {
+        Value::Number((page + 1).into())
+    } else {
+        Value::Null
+    };
+    let page_url_for = |p: i64| build_pagy_url(base_path, raw_query, q, &p.to_string());
+    let scaffold_url = build_pagy_url(base_path, raw_query, q, "__pagy_page__");
+    let empty_page_url = build_pagy_url(base_path, raw_query, q, "");
+    let prev_url = prev
+        .as_i64()
+        .map(&page_url_for)
+        .unwrap_or_else(|| empty_page_url.clone());
+    let next_url = next
+        .as_i64()
+        .map(&page_url_for)
+        .unwrap_or(empty_page_url);
+    let vars_page = match q.get("page") {
+        Some(raw) => Value::String(raw.clone()),
+        None => Value::Number(page.into()),
+    };
+    let series = pagy_series(page, pages);
+    serde_json::json!({
+        "scaffold_url": scaffold_url,
+        "first_url": page_url_for(1),
+        "prev_url": prev_url,
+        "page_url": page_url_for(page),
+        "next_url": next_url,
+        "last_url": page_url_for(pages),
+        "count": total,
+        "page": page,
+        "items": per,
+        "vars": {
+            "page": vars_page,
+            "items": per,
+            "outset": 0,
+            "size": [1, 4, 4, 1],
+            "page_param": "page",
+            "params": {},
+            "fragment": "",
+            "link_extra": "",
+            "i18n_key": "pagy.item_name",
+            "cycle": false,
+            "count": total,
+            "overflow": "empty_page",
+            "metadata": [
+                "scaffold_url",
+                "first_url",
+                "prev_url",
+                "page_url",
+                "next_url",
+                "last_url",
+                "count",
+                "page",
+                "items",
+                "vars",
+                "pages",
+                "last",
+                "in",
+                "from",
+                "to",
+                "prev",
+                "next",
+                "series",
+            ],
+        },
+        "pages": pages,
+        "last": pages,
+        "in": in_count,
+        "from": from,
+        "to": to,
+        "prev": prev,
+        "next": next,
+        "series": series,
+    })
 }
 
 fn build_pagy_url(base_path: &str, raw_query: Option<&str>, q: &Q, page_val: &str) -> String {
@@ -1645,95 +1830,10 @@ async fn nft_items_index_impl(
         Some(cid) => format!("/api/v2/nft/collections/{cid}/items"),
         None => "/api/v2/nft/items".to_string(),
     };
-    let pages = if total == 0 {
-        1
-    } else {
-        (total + per - 1) / per
-    };
     let in_count = items.len() as i64;
-    let from = if in_count == 0 { 0 } else { offset + 1 };
-    let to = if in_count == 0 { 0 } else { offset + in_count };
-    let prev = if page > 1 && page <= pages {
-        Value::Number((page - 1).into())
-    } else {
-        Value::Null
-    };
-    let next = if page < pages {
-        Value::Number((page + 1).into())
-    } else {
-        Value::Null
-    };
-    let page_url_for = |p: i64| build_pagy_url(&base_path, raw_query, q, &p.to_string());
-    let scaffold_url = build_pagy_url(&base_path, raw_query, q, "__pagy_page__");
-    let empty_page_url = build_pagy_url(&base_path, raw_query, q, "");
-    let prev_url = prev
-        .as_i64()
-        .map(&page_url_for)
-        .unwrap_or_else(|| empty_page_url.clone());
-    let next_url = next
-        .as_i64()
-        .map(&page_url_for)
-        .unwrap_or(empty_page_url);
-    let vars_page = match q.get("page") {
-        Some(raw) => Value::String(raw.clone()),
-        None => Value::Number(page.into()),
-    };
-    let series = pagy_series(page, pages);
     json(serde_json::json!({
         "data": items,
-        "pagination": {
-            "scaffold_url": scaffold_url,
-            "first_url": page_url_for(1),
-            "prev_url": prev_url,
-            "page_url": page_url_for(page),
-            "next_url": next_url,
-            "last_url": page_url_for(pages),
-            "count": total,
-            "page": page,
-            "items": per,
-            "vars": {
-                "page": vars_page,
-                "items": per,
-                "outset": 0,
-                "size": [1, 4, 4, 1],
-                "page_param": "page",
-                "params": {},
-                "fragment": "",
-                "link_extra": "",
-                "i18n_key": "pagy.item_name",
-                "cycle": false,
-                "count": total,
-                "overflow": "empty_page",
-                "metadata": [
-                    "scaffold_url",
-                    "first_url",
-                    "prev_url",
-                    "page_url",
-                    "next_url",
-                    "last_url",
-                    "count",
-                    "page",
-                    "items",
-                    "vars",
-                    "pages",
-                    "last",
-                    "in",
-                    "from",
-                    "to",
-                    "prev",
-                    "next",
-                    "series",
-                ],
-            },
-            "pages": pages,
-            "last": pages,
-            "in": in_count,
-            "from": from,
-            "to": to,
-            "prev": prev,
-            "next": next,
-            "series": series,
-        }
+        "pagination": pagy_metadata_json(&base_path, raw_query, q, total, page, per, in_count),
     }))
 }
 async fn find_token_collection(s: &AppState, cid: &str) -> Option<Map<String, Value>> {
@@ -3787,6 +3887,43 @@ mod tests {
                 json!(54),
                 json!("gap"),
                 json!(252),
+            ]
+        );
+        // Pagy 5.10.1 does not emit "gap" for a single-page hole (page 2 or page 19)
+        assert_eq!(
+            pagy_series(7, 20),
+            vec![
+                json!(1),
+                json!(2),
+                json!(3),
+                json!(4),
+                json!(5),
+                json!(6),
+                json!("7"),
+                json!(8),
+                json!(9),
+                json!(10),
+                json!(11),
+                json!("gap"),
+                json!(20),
+            ]
+        );
+        assert_eq!(
+            pagy_series(14, 20),
+            vec![
+                json!(1),
+                json!("gap"),
+                json!(10),
+                json!(11),
+                json!(12),
+                json!(13),
+                json!("14"),
+                json!(15),
+                json!(16),
+                json!(17),
+                json!(18),
+                json!(19),
+                json!(20),
             ]
         );
         let q = std::collections::HashMap::new();
