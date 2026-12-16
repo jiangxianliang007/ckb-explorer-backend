@@ -218,14 +218,14 @@ async fn duplicate_slashes_and_etag_304_and_statistics_defaults() {
         .as_str()
         .unwrap()
         .contains("page=__pagy_page__"));
-    assert!(v["pagination"]["prev_url"]
-        .as_str()
-        .unwrap()
-        .ends_with("page="));
-    assert!(v["pagination"]["next_url"]
-        .as_str()
-        .unwrap()
-        .ends_with("page="));
+    assert_eq!(
+        v["pagination"]["prev_url"].as_str().unwrap(),
+        "/api/v2/nft/items?page=&limit=10"
+    );
+    assert_eq!(
+        v["pagination"]["next_url"].as_str().unwrap(),
+        "/api/v2/nft/items?page=&limit=10"
+    );
     assert_eq!(v["pagination"]["vars"]["page"], "1");
     assert_eq!(v["pagination"]["vars"]["page_param"], "page");
     assert_eq!(v["pagination"]["vars"]["overflow"], "empty_page");
@@ -281,6 +281,23 @@ async fn v1_validation_errors() {
         .await
         .unwrap();
     assert_eq!(body_json(r).await[0]["code"], 1020);
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/daily_statistics/avg_hash_rate"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public")
+    );
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/daily_statistics/not_a_real_indicator"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+    assert_eq!(body_json(r).await[0]["code"], 1024);
 }
 #[tokio::test]
 async fn v1_skip_header_routes() {

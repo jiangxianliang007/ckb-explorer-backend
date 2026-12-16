@@ -250,7 +250,7 @@ async fn all_routes_against_seeded_pg() {
         "/api/v1/dao_contract_transactions/1".into(),
         "/api/v1/dao_depositors".into(),
         "/api/v1/dao_depositors/download_csv".into(),
-        "/api/v1/daily_statistics/1700000000?indicator=transactions_count".into(),
+        "/api/v1/daily_statistics/avg_hash_rate".into(),
         "/api/v1/epoch_statistics/0?indicator=difficulty".into(),
         "/api/v1/distribution_data/1?indicator=address_balance_distribution-average_block_time-miner_address_distribution".into(),
         "/api/v1/monetary_data/1?indicator=nominal_apc20-nominal_inflation_rate-real_inflation_rate".into(),

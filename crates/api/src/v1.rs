@@ -381,6 +381,8 @@ struct CellEnrichment {
     token_items_by_ts: std::collections::HashMap<String, Map<String, Value>>,
     cell_data: std::collections::HashMap<String, String>,
     omiga_infos: std::collections::HashMap<(String, String, String), Map<String, Value>>,
+    /// For `m_nft_token`: maps class_args (`type_script.args[0..50]`) -> (class_name, total, class_script_hash).
+    m_nft_classes: std::collections::HashMap<String, (String, u32, String)>,
 }
 
 fn script_to_node(r: &Map<String, Value>) -> Value {
@@ -450,6 +452,7 @@ async fn fetch_cell_enrichment(
     let mut spore_item_ts_ids = Vec::new();
     let mut data_cell_ids = Vec::new();
     let mut want_omiga_info = false;
+    let mut want_m_nft_token_ts_ids = Vec::new();
 
     for co in cells {
         let cid = get_str(co, "id");
@@ -488,6 +491,14 @@ async fn fetch_cell_enrichment(
             }
             "omiga_inscription_info" => {
                 want_omiga_info = true;
+            }
+            "m_nft_issuer" | "m_nft_class" => {
+                if !cid.is_empty() {
+                    data_cell_ids.push(cid.clone());
+                }
+            }
+            "m_nft_token" if !tsid.is_empty() => {
+                want_m_nft_token_ts_ids.push(tsid);
             }
             _ => {}
         }
@@ -650,6 +661,59 @@ async fn fetch_cell_enrichment(
         }
     }
 
+    let mut m_nft_classes = std::collections::HashMap::new();
+    if !want_m_nft_token_ts_ids.is_empty() {
+        let mut class_args_set = Vec::new();
+        for tsid in &want_m_nft_token_ts_ids {
+            if let Some(ts) = type_scripts.get(tsid) {
+                let args = get_str(ts, "args");
+                if args.len() >= 50 {
+                    let prefix = args[..50].to_string();
+                    if !class_args_set.contains(&prefix) {
+                        class_args_set.push(prefix);
+                    }
+                }
+            }
+        }
+        if !class_args_set.is_empty() {
+            if let Some(ch_bytes) = hex_bytes(&s.cfg.token_class_script_code_hash) {
+                let cls_ts_rows = all_bound(
+                    s,
+                    "SELECT id, args, script_hash FROM type_scripts WHERE code_hash = $1 AND args = ANY($2)",
+                    &[bytes(ch_bytes), text_list(&class_args_set)],
+                )
+                .await;
+                for cts in &cls_ts_rows {
+                    let cts_id: i64 = get_str(cts, "id").parse().unwrap_or(-1);
+                    let cls_cell = one_bound(
+                        s,
+                        "SELECT cd.data FROM cell_outputs co JOIN cell_data cd ON cd.cell_output_id = co.id WHERE co.type_script_id = $1 AND co.status IN (0, 2) ORDER BY co.id DESC LIMIT 1",
+                        &[int(cts_id)],
+                    )
+                    .await;
+                    let cls_cell = match cls_cell {
+                        Some(r) => Some(r),
+                        None => {
+                            one_bound(
+                                s,
+                                "SELECT cd.data FROM cell_outputs_dead co JOIN cell_data cd ON cd.cell_output_id = co.id WHERE co.type_script_id = $1 ORDER BY co.id DESC LIMIT 1",
+                                &[int(cts_id)],
+                            )
+                            .await
+                        }
+                    };
+                    if let Some(cd) = cls_cell {
+                        let (name, total) = parse_m_nft_class_data(&get_str(&cd, "data"));
+                        m_nft_classes.insert(
+                            get_str(cts, "args"),
+                            (name, total, get_str(cts, "script_hash")),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     CellEnrichment {
         lock_scripts,
         type_scripts,
@@ -660,6 +724,7 @@ async fn fetch_cell_enrichment(
         token_items_by_ts,
         cell_data,
         omiga_infos,
+        m_nft_classes,
     }
 }
 
@@ -763,6 +828,78 @@ fn build_omiga_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment)
     }
 }
 
+fn parse_m_nft_issuer_name(data_hex: &str) -> String {
+    let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex)).unwrap_or_default();
+    if raw.len() <= 11 {
+        return String::new();
+    }
+    let s = String::from_utf8_lossy(&raw[11..]).replace('\0', "");
+    serde_json::from_str::<Value>(&s)
+        .ok()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from))
+        .unwrap_or_default()
+}
+
+fn parse_m_nft_class_data(data_hex: &str) -> (String, u32) {
+    let raw = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex)).unwrap_or_default();
+    if raw.len() < 12 {
+        return (String::new(), 0);
+    }
+    let total = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
+    let name_len = u16::from_be_bytes([raw[10], raw[11]]) as usize;
+    let name = if raw.len() >= 12 + name_len {
+        String::from_utf8_lossy(&raw[12..12 + name_len]).replace('\0', "")
+    } else {
+        String::new()
+    };
+    (name, total)
+}
+
+fn build_m_nft_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment) -> Value {
+    match ct {
+        "m_nft_issuer" => {
+            let cid = get_str(co, "id");
+            let data = enr.cell_data.get(&cid).map(|s| s.as_str()).unwrap_or("");
+            hash_value_to_s(serde_json::json!({
+                "issuer_name": parse_m_nft_issuer_name(data),
+            }))
+        }
+        "m_nft_class" => {
+            let cid = get_str(co, "id");
+            let data = enr.cell_data.get(&cid).map(|s| s.as_str()).unwrap_or("");
+            let (name, total) = parse_m_nft_class_data(data);
+            hash_value_to_s(serde_json::json!({
+                "class_name": name,
+                "total": total,
+                "type_hash": co.get("type_hash").cloned().unwrap_or(Value::Null),
+            }))
+        }
+        "m_nft_token" => {
+            let tsid = get_str(co, "type_script_id");
+            if let Some(ts) = enr.type_scripts.get(&tsid) {
+                let args = get_str(ts, "args");
+                if args.len() >= 50 {
+                    let prefix = &args[..50];
+                    if let Some((cls_name, total, cls_th)) = enr.m_nft_classes.get(prefix) {
+                        return hash_value_to_s(serde_json::json!({
+                            "class_name": cls_name,
+                            "token_id": &args[50..],
+                            "total": total,
+                            "collection": { "type_hash": cls_th },
+                        }));
+                    }
+                }
+            }
+            hash_value_to_s(serde_json::json!({
+                "class_name": "",
+                "token_id": Value::Null,
+                "total": "",
+            }))
+        }
+        _ => serde_json::json!({}),
+    }
+}
+
 fn merge_display_cell_extras(
     obj: &mut Map<String, Value>,
     co: &Map<String, Value>,
@@ -810,6 +947,11 @@ fn merge_display_cell_extras(
         "omiga_inscription_info" | "omiga_inscription" => {
             let info = build_omiga_info_val(co, &ct, enr);
             obj.insert("omiga_inscription_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "m_nft_issuer" | "m_nft_class" | "m_nft_token" => {
+            let info = build_m_nft_info_val(co, &ct, enr);
+            obj.insert("m_nft_info".into(), info.clone());
             obj.insert("extra_info".into(), info);
         }
         _ => {}
@@ -878,6 +1020,9 @@ fn cell_output_serializer_attrs(
         }
         "omiga_inscription_info" | "omiga_inscription" => {
             with_type(build_omiga_info_val(co, &ct, enr), "omiga_inscription")
+        }
+        "m_nft_issuer" | "m_nft_class" | "m_nft_token" => {
+            with_type(build_m_nft_info_val(co, &ct, enr), "m_nft")
         }
         "stablepp_pool" => serde_json::json!({ "type": "stablepp_pool", "capacity": cap_str }),
         _ => Value::Null,
@@ -1838,7 +1983,7 @@ pub(crate) async fn address_extras(
     a: &Map<String, Value>,
 ) -> (Value, bool, Option<Value>, Value, Value) {
     let aid: i64 = get_str(a, "id").parse().unwrap_or(-1);
-    let rows = all_bound(s, "SELECT ua.symbol, ua.decimal, ua.amount, ua.udt_type AS ua_udt_type, u.type_hash AS u_type_hash, u.icon_file, u.udt_type AS u_type, u.total_amount, u.published, u.code_hash, u.args, u.hash_type, u.id AS udt_id FROM udt_accounts ua JOIN udts u ON u.id = ua.udt_id WHERE ua.address_id = $1 AND ua.published = true", &[int(aid)]).await;
+    let rows = all_bound(s, "SELECT ua.symbol, ua.full_name, ua.nft_token_id, ua.decimal, ua.amount, ua.udt_type AS ua_udt_type, u.type_hash AS u_type_hash, u.icon_file, u.udt_type AS u_type, u.total_amount, u.published, u.code_hash, u.args, u.hash_type, u.id AS udt_id FROM udt_accounts ua JOIN udts u ON u.id = ua.udt_id WHERE ua.address_id = $1 AND ua.published = true", &[int(aid)]).await;
     let mut accounts = Vec::new();
     for r in &rows {
         let type_name = enum_name("udt_type", r.get("u_type").unwrap_or(&Value::Null))
@@ -1849,6 +1994,60 @@ pub(crate) async fn address_extras(
         } else {
             Value::Null
         };
+        if type_name == "m_nft_token" {
+            let th = get_str(r, "u_type_hash");
+            let coll_th = one_bound(
+                s,
+                "SELECT cts.script_hash FROM type_scripts ts JOIN token_items ti ON ti.type_script_id = ts.id JOIN token_collections tc ON tc.id = ti.collection_id LEFT JOIN type_scripts cts ON cts.id = tc.type_script_id WHERE ts.script_hash = $1 LIMIT 1",
+                &[txt(&th)],
+            )
+            .await
+            .and_then(|x| x.get("script_hash").cloned())
+            .unwrap_or(Value::Null);
+            accounts.push(serde_json::json!({
+                "symbol": r.get("full_name").cloned().unwrap_or(Value::Null),
+                "decimal": get_str(r, "decimal"),
+                "amount": get_str(r, "amount"),
+                "type_hash": r.get("u_type_hash").cloned().unwrap_or(Value::Null),
+                "collection": { "type_hash": coll_th },
+                "udt_icon_file": r.get("icon_file").cloned().unwrap_or(Value::Null),
+                "udt_type": type_name,
+                "udt_type_script": ts,
+            }));
+            continue;
+        }
+        if matches!(type_name.as_str(), "spore_cell" | "did_cell") {
+            let th = get_str(r, "u_type_hash");
+            let coll_th = one_bound(
+                s,
+                "SELECT cts.script_hash FROM type_scripts ts JOIN token_items ti ON ti.type_script_id = ts.id JOIN token_collections tc ON tc.id = ti.collection_id LEFT JOIN type_scripts cts ON cts.id = tc.type_script_id WHERE ts.script_hash = $1 LIMIT 1",
+                &[txt(&th)],
+            )
+            .await
+            .and_then(|x| x.get("script_hash").cloned())
+            .unwrap_or(Value::Null);
+            let cell_data = one_bound(
+                s,
+                "SELECT cd.data FROM type_scripts ts JOIN cell_outputs co ON co.type_script_id = ts.id LEFT JOIN cell_data cd ON cd.cell_output_id = co.id WHERE ts.script_hash = $1 ORDER BY CASE WHEN co.status IN (0, 2) THEN 0 ELSE 1 END, co.id DESC LIMIT 1",
+                &[txt(&th)],
+            )
+            .await
+            .map(|x| {
+                let d = get_str(&x, "data");
+                Value::String(if d.is_empty() { "0x".into() } else { d })
+            })
+            .unwrap_or(Value::Null);
+            accounts.push(serde_json::json!({
+                "symbol": r.get("full_name").cloned().unwrap_or(Value::Null),
+                "amount": get_str(r, "nft_token_id"),
+                "type_hash": r.get("u_type_hash").cloned().unwrap_or(Value::Null),
+                "collection": { "type_hash": coll_th },
+                "udt_icon_file": cell_data,
+                "udt_type": type_name,
+                "udt_type_script": ts,
+            }));
+            continue;
+        }
         let mut entry = serde_json::json!({
             "symbol": r.get("symbol").cloned().unwrap_or(Value::Null),
             "decimal": get_str(r, "decimal"), "amount": get_str(r, "amount"),
@@ -3066,46 +3265,158 @@ async fn dao_depositors_csv(State(s): State<AppState>) -> Response {
             .collect(),
     )
 }
+const DAILY_STAT_INDICATORS: &[&str] = &[
+    "transactions_count",
+    "addresses_count",
+    "total_dao_deposit",
+    "live_cells_count",
+    "dead_cells_count",
+    "avg_hash_rate",
+    "avg_difficulty",
+    "uncle_rate",
+    "total_depositors_count",
+    "address_balance_distribution",
+    "total_tx_fee",
+    "occupied_capacity",
+    "daily_dao_deposit",
+    "daily_dao_depositors_count",
+    "daily_dao_withdraw",
+    "circulation_ratio",
+    "nodes_count",
+    "circulating_supply",
+    "burnt",
+    "locked_capacity",
+    "treasury_amount",
+    "mining_reward",
+    "deposit_compensation",
+    "liquidity",
+    "created_at_unixtimestamp",
+    "ckb_hodl_wave",
+    "holder_count",
+    "knowledge_size",
+    "activity_address_contract_distribution",
+    "updated_at",
+];
+
+fn truncate_decimal_str(raw: &str, scale: i64) -> String {
+    use bigdecimal::BigDecimal;
+    use std::str::FromStr;
+    let Ok(bd) = BigDecimal::from_str(raw) else {
+        return raw.to_string();
+    };
+    let truncated = bd.with_scale_round(scale, bigdecimal::RoundingMode::Down);
+    trim_decimal_str(&truncated.to_plain_string())
+}
+
 async fn daily_stat(
     State(s): State<AppState>,
     Path(id): Path<String>,
-    Query(q): Query<Q>,
+    Query(_q): Query<Q>,
 ) -> Response {
-    let ind = q.get("indicator").cloned().unwrap_or_default();
-    let row = one_sql(
-        &s,
-        &format!(
-            "SELECT * FROM daily_statistics WHERE created_at_unixtimestamp = {} LIMIT 1",
-            id.parse::<i64>().unwrap_or(-1)
-        ),
-    )
-    .await
-    .or(None);
-    let Some(row) = row else {
+    let indicators: Vec<&str> = id.split('-').filter(|x| !x.is_empty()).collect();
+    if indicators.is_empty()
+        || indicators
+            .iter()
+            .any(|k| !DAILY_STAT_INDICATORS.contains(k))
+    {
         return e(
-            1004,
-            "Daily Statistic Not Found",
-            "No daily statistic records found",
-            404,
+            1024,
+            "URI parameters is invalid",
+            "Given indicator name is invalid",
+            422,
         );
-    };
-    let mut a = Map::new();
-    a.insert("created_at_unixtimestamp".into(), Value::String(id.clone()));
-    for key in ind.split('-').filter(|x| !x.is_empty()) {
-        if let Some(v) = row.get(key) {
-            a.insert(
-                key.to_string(),
-                if v.is_number() {
-                    Value::String(v.to_string())
-                } else {
-                    v.clone()
-                },
-            );
+    }
+    let mut select_cols: Vec<&str> = vec!["id", "created_at_unixtimestamp"];
+    for &ind in &indicators {
+        match ind {
+            "burnt" => {
+                if !select_cols.contains(&"treasury_amount") {
+                    select_cols.push("treasury_amount");
+                }
+            }
+            "liquidity" => {
+                if !select_cols.contains(&"circulating_supply") {
+                    select_cols.push("circulating_supply");
+                }
+                if !select_cols.contains(&"total_dao_deposit") {
+                    select_cols.push("total_dao_deposit");
+                }
+            }
+            other => {
+                if !select_cols.contains(&other) {
+                    select_cols.push(other);
+                }
+            }
         }
     }
+    let sql = format!(
+        "SELECT {} FROM daily_statistics ORDER BY created_at_unixtimestamp ASC",
+        select_cols.join(", ")
+    );
+    let rows = all(&s, &sql).await;
+    let items: Vec<(Value, Value)> = rows
+        .iter()
+        .map(|row| {
+            let mut a = Map::new();
+            a.insert(
+                "created_at_unixtimestamp".into(),
+                Value::String(get_str(row, "created_at_unixtimestamp")),
+            );
+            for &ind in &indicators {
+                let val = match ind {
+                    "avg_hash_rate" => Value::String(truncate_decimal_str(
+                        &get_str(row, "avg_hash_rate"),
+                        6,
+                    )),
+                    "avg_difficulty" => Value::String(truncate_decimal_str(
+                        &get_str(row, "avg_difficulty"),
+                        3,
+                    )),
+                    "circulation_ratio" => Value::String(truncate_decimal_str(
+                        &get_str(row, "circulation_ratio"),
+                        4,
+                    )),
+                    "burnt" => {
+                        let t: i128 = get_str(row, "treasury_amount").parse().unwrap_or(0);
+                        let burn_quota: i128 = 840_000_000_000_000_000;
+                        Value::String((t + burn_quota).to_string())
+                    }
+                    "liquidity" => {
+                        use bigdecimal::BigDecimal;
+                        use std::str::FromStr;
+                        let cs = BigDecimal::from_str(&get_str(row, "circulating_supply"))
+                            .unwrap_or_default();
+                        let dao = BigDecimal::from_str(&get_str(row, "total_dao_deposit"))
+                            .unwrap_or_default();
+                        Value::String(trim_decimal_str(&(cs - dao).to_plain_string()))
+                    }
+                    "total_tx_fee"
+                    | "occupied_capacity"
+                    | "daily_dao_deposit"
+                    | "daily_dao_depositors_count"
+                    | "daily_dao_withdraw"
+                    | "nodes_count"
+                    | "locked_capacity"
+                    | "holder_count" => Value::String(get_str(row, ind)),
+                    "address_balance_distribution"
+                    | "ckb_hodl_wave"
+                    | "activity_address_contract_distribution" => match row.get(ind) {
+                        Some(Value::String(st)) => {
+                            serde_json::from_str(st).unwrap_or(Value::String(st.clone()))
+                        }
+                        Some(v) => v.clone(),
+                        None => Value::Null,
+                    },
+                    _ => row.get(ind).cloned().unwrap_or(Value::Null),
+                };
+                a.insert(ind.to_string(), val);
+            }
+            (row_id(row), Value::Object(a))
+        })
+        .collect();
     with_cache_control(
-        json(v1_data(&row_id(&row), "daily_statistic", Value::Object(a))),
-        "max-age=60, public",
+        json(v1_list_no_meta(items, "daily_statistic")),
+        "public",
     )
 }
 async fn epoch_stat(

@@ -3,7 +3,7 @@ use crate::http::*;
 use crate::shaping::*;
 use crate::state::AppState;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -772,26 +772,142 @@ async fn tx_raw(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     }
     with_cache_control(json(v), "max-age=86400, public")
 }
+/// Parse OP_RETURN scriptPubKey hex stored in `bitcoin_vouts.data` (Rails stores ASCII hex bytes
+/// in PG bytea, so `row_to_map` yields `"0x36613230..."` whose UTF-8 is `"6a20<64-hex>"`).
+fn extract_op_return_commitment(raw_val: &Value) -> Option<String> {
+    let raw = raw_val.as_str()?;
+    let hex_body = raw.strip_prefix("0x").unwrap_or(raw);
+    let script_hex = if let Ok(bytes) = hex::decode(hex_body) {
+        if bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+            String::from_utf8(bytes).unwrap_or_else(|_| hex_body.to_string())
+        } else {
+            hex_body.to_string()
+        }
+    } else {
+        hex_body.to_string()
+    };
+    let lower = script_hex.to_ascii_lowercase();
+    let rest = lower.strip_prefix("6a")?;
+    if rest.len() < 2 {
+        return None;
+    }
+    let push_byte = u8::from_str_radix(&rest[0..2], 16).ok()?;
+    let payload_hex = if push_byte <= 0x4b {
+        let byte_len = (push_byte as usize) * 2;
+        rest.get(2..2 + byte_len)?
+    } else if push_byte == 0x4c && rest.len() >= 4 {
+        let byte_len = (u8::from_str_radix(&rest[2..4], 16).ok()? as usize) * 2;
+        rest.get(4..4 + byte_len)?
+    } else {
+        &rest[2..]
+    };
+    Some(payload_hex.to_string())
+}
+
+fn molecule_pack_script(code_hash_hex: &str, hash_type_str: &str, args_hex: &str) -> Option<Vec<u8>> {
+    let ch = hex::decode(code_hash_hex.strip_prefix("0x").unwrap_or(code_hash_hex)).ok()?;
+    if ch.len() != 32 {
+        return None;
+    }
+    let ht: u8 = match hash_type_str {
+        "data" => 0,
+        "type" => 1,
+        "data1" => 2,
+        "data2" => 4,
+        _ => 0,
+    };
+    let args = hex::decode(args_hex.strip_prefix("0x").unwrap_or(args_hex)).unwrap_or_default();
+    let args_len = args.len() as u32;
+    let total_size: u32 = 16 + 32 + 1 + 4 + args_len;
+    let mut buf = Vec::with_capacity(total_size as usize);
+    buf.extend_from_slice(&total_size.to_le_bytes());
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&(16u32 + 32).to_le_bytes());
+    buf.extend_from_slice(&(16u32 + 32 + 1).to_le_bytes());
+    buf.extend_from_slice(&ch);
+    buf.push(ht);
+    buf.extend_from_slice(&args_len.to_le_bytes());
+    buf.extend_from_slice(&args);
+    Some(buf)
+}
+
+fn molecule_pack_output(
+    capacity: u64,
+    lock_packed: &[u8],
+    type_packed: Option<&[u8]>,
+) -> Vec<u8> {
+    let type_bytes = type_packed.unwrap_or(&[]);
+    let off0: u32 = 16;
+    let off1: u32 = off0 + 8;
+    let off2: u32 = off1 + lock_packed.len() as u32;
+    let total: u32 = off2 + type_bytes.len() as u32;
+    let mut buf = Vec::with_capacity(total as usize);
+    buf.extend_from_slice(&total.to_le_bytes());
+    buf.extend_from_slice(&off0.to_le_bytes());
+    buf.extend_from_slice(&off1.to_le_bytes());
+    buf.extend_from_slice(&off2.to_le_bytes());
+    buf.extend_from_slice(&capacity.to_le_bytes());
+    buf.extend_from_slice(lock_packed);
+    buf.extend_from_slice(type_bytes);
+    buf
+}
+
+fn decimal_to_f64(m: &Map<String, Value>, k: &str) -> f64 {
+    get_str(m, k).parse::<f64>().unwrap_or(0.0)
+}
+
+fn format_rails_float_str(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{:.1}", v)
+    } else {
+        format!("{v}")
+    }
+}
+
 async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    use sha2::{Digest as _, Sha256};
+
     let Some(tx) = find_tx_row(&s, &id).await else {
         return notfound();
     };
     let txid_i: i64 = get_str(&tx, "id").parse().unwrap_or(-1);
-    let vouts = all_bound(&s, "SELECT bv.*, ba.address_hash FROM bitcoin_vouts bv LEFT JOIN bitcoin_addresses ba ON ba.id = bv.bitcoin_address_id WHERE bv.ckb_transaction_id = $1", &[int(txid_i)]).await;
-    let mut transfers: Vec<Value> = Vec::new();
-    for v in &vouts {
-        if let Some(addr) = v.get("address_hash") {
-            if !addr.is_null() {
-                transfers.push(serde_json::json!({"address": addr.clone(), "transfers": []}));
-            }
-        }
-    }
+    let p1 = [int(txid_i)];
+    let p2 = [int(txid_i)];
+    let p3 = [int(txid_i)];
+    let p4 = [int(txid_i)];
+    let (vouts, ann, in_cells, out_cells) = tokio::join!(
+        all_bound(
+            &s,
+            "SELECT bv.*, ba.address_hash FROM bitcoin_vouts bv LEFT JOIN bitcoin_addresses ba ON ba.id = bv.bitcoin_address_id WHERE bv.ckb_transaction_id = $1",
+            &p1,
+        ),
+        one_bound(
+            &s,
+            "SELECT leap_direction, transfer_step FROM bitcoin_annotations WHERE ckb_transaction_id = $1 LIMIT 1",
+            &p2,
+        ),
+        all_bound(
+            &s,
+            "SELECT co.id, co.tx_hash, co.cell_index, co.capacity, co.cell_type, co.type_hash, co.udt_amount, co.address_id, co.lock_script_id, co.type_script_id FROM cell_inputs ci JOIN cell_outputs co ON co.id = ci.previous_cell_output_id WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC",
+            &p3,
+        ),
+        all_bound(
+            &s,
+            "SELECT co.id, co.tx_hash, co.cell_index, co.capacity, co.cell_type, co.type_hash, co.udt_amount, co.address_id, co.lock_script_id, co.type_script_id FROM cell_outputs co WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC",
+            &p4,
+        ),
+    );
+
     let opr = vouts
         .iter()
         .find(|v| v.get("op_return") == Some(&Value::Bool(true)));
-    let (mut txid_v, mut conf_v, mut commit_v) = (Value::Null, Value::Null, Value::Null);
+    let mut txid_v = Value::Null;
+    let mut conf_v = Value::Null;
+    let mut commit_v = Value::Null;
+    let mut commit_verified_v = Value::Null;
+
     if let Some(op) = opr {
-        commit_v = op.get("data").cloned().unwrap_or(Value::Null);
+        let extracted_commit = op.get("data").and_then(extract_op_return_commitment);
         let btid: i64 = get_str(op, "bitcoin_transaction_id").parse().unwrap_or(-1);
         if let Some(bt) = one_bound(
             &s,
@@ -800,16 +916,313 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
         )
         .await
         {
-            txid_v = bt.get("txid").cloned().unwrap_or(Value::Null);
-            conf_v = bt.get("block_height").cloned().unwrap_or(Value::Null);
+            let btc_txid = get_str(&bt, "txid");
+            txid_v = Value::String(btc_txid.clone());
+            commit_v = extracted_commit
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null);
+            let ckey = format!("btc_confirmations:{btc_txid}");
+            let conf_i64: i64 = if let Some(cached) = s.cache.get(&ckey).await {
+                cached.parse().unwrap_or(0)
+            } else {
+                let c = match s
+                    .btc
+                    .call("getrawtransaction", serde_json::json!([&btc_txid, 2]))
+                    .await
+                {
+                    Ok(v) => v.get("confirmations").and_then(|x| x.as_i64()).unwrap_or(0),
+                    Err(_) => 0,
+                };
+                s.cache.set(&ckey, &c.to_string(), 30).await;
+                c
+            };
+            conf_v = Value::Number(conf_i64.into());
+
+            if let Some(ref expected_commit) = extracted_commit {
+                let rgb_ins: Vec<&Map<String, Value>> = in_cells
+                    .iter()
+                    .filter(|c| !get_str(c, "type_script_id").is_empty())
+                    .collect();
+                let rgb_outs: Vec<&Map<String, Value>> = out_cells
+                    .iter()
+                    .filter(|c| !get_str(c, "type_script_id").is_empty())
+                    .collect();
+                if rgb_ins.len() <= 255 && rgb_outs.len() <= 255 {
+                    let ls_ids: Vec<String> = rgb_outs
+                        .iter()
+                        .map(|c| get_str(c, "lock_script_id"))
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                    let ts_ids: Vec<String> = rgb_outs
+                        .iter()
+                        .map(|c| get_str(c, "type_script_id"))
+                        .filter(|x| !x.is_empty())
+                        .collect();
+                    let out_ids: Vec<String> = rgb_outs.iter().map(|c| get_str(c, "id")).collect();
+                    let (ls_map, ts_map, cd_map) = tokio::join!(
+                        async {
+                            if ls_ids.is_empty() {
+                                std::collections::HashMap::new()
+                            } else {
+                                all_bound(
+                                    &s,
+                                    "SELECT id, code_hash, hash_type, args FROM lock_scripts WHERE id = ANY($1)",
+                                    &[int_list(&ls_ids)],
+                                )
+                                .await
+                                .into_iter()
+                                .map(|r| (get_str(&r, "id"), r))
+                                .collect()
+                            }
+                        },
+                        async {
+                            if ts_ids.is_empty() {
+                                std::collections::HashMap::new()
+                            } else {
+                                all_bound(
+                                    &s,
+                                    "SELECT id, code_hash, hash_type, args FROM type_scripts WHERE id = ANY($1)",
+                                    &[int_list(&ts_ids)],
+                                )
+                                .await
+                                .into_iter()
+                                .map(|r| (get_str(&r, "id"), r))
+                                .collect()
+                            }
+                        },
+                        async {
+                            if out_ids.is_empty() {
+                                std::collections::HashMap::new()
+                            } else {
+                                all_bound(
+                                    &s,
+                                    "SELECT cell_output_id, data FROM cell_data WHERE cell_output_id = ANY($1)",
+                                    &[int_list(&out_ids)],
+                                )
+                                .await
+                                .into_iter()
+                                .map(|r| (get_str(&r, "cell_output_id"), get_str(&r, "data")))
+                                .collect()
+                            }
+                        },
+                    );
+                    let mut hasher = Sha256::new();
+                    hasher.update(b"RGB++");
+                    hasher.update([0u8, 0u8]);
+                    hasher.update([rgb_ins.len() as u8, rgb_outs.len() as u8]);
+                    let mut ok = true;
+                    for inp in &rgb_ins {
+                        let txh = get_str(inp, "tx_hash");
+                        if let Ok(b) = hex::decode(txh.strip_prefix("0x").unwrap_or(&txh)) {
+                            if b.len() == 32 {
+                                hasher.update(&b);
+                                let idx: u32 = get_str(inp, "cell_index").parse().unwrap_or(0);
+                                hasher.update(idx.to_le_bytes());
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    for outp in &rgb_outs {
+                        let lsid = get_str(outp, "lock_script_id");
+                        let tsid = get_str(outp, "type_script_id");
+                        let Some(ls) = ls_map.get(&lsid) else {
+                            ok = false;
+                            break;
+                        };
+                        let raw_args = get_str(ls, "args");
+                        let zeroed_args = if raw_args.len() >= 10 {
+                            format!("{}{}", &raw_args[..10], "0".repeat(64))
+                        } else {
+                            raw_args
+                        };
+                        let Some(lp) = molecule_pack_script(
+                            &get_str(ls, "code_hash"),
+                            &get_str(ls, "hash_type"),
+                            &zeroed_args,
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        let tp = ts_map.get(&tsid).and_then(|ts| {
+                            molecule_pack_script(
+                                &get_str(ts, "code_hash"),
+                                &get_str(ts, "hash_type"),
+                                &get_str(ts, "args"),
+                            )
+                        });
+                        let cap_u64: u64 = get_str(outp, "capacity")
+                            .split('.')
+                            .next()
+                            .unwrap_or("0")
+                            .parse()
+                            .unwrap_or(0);
+                        let packed_out = molecule_pack_output(cap_u64, &lp, tp.as_deref());
+                        hasher.update(&packed_out);
+                        let oid = get_str(outp, "id");
+                        let data_hex = cd_map.get(&oid).map(|x| x.as_str()).unwrap_or("0x");
+                        let data_bytes = hex::decode(data_hex.strip_prefix("0x").unwrap_or(data_hex))
+                            .unwrap_or_default();
+                        hasher.update((data_bytes.len() as u32).to_le_bytes());
+                        hasher.update(&data_bytes);
+                    }
+                    if ok {
+                        let first = hasher.finalize();
+                        let second = Sha256::digest(first);
+                        let calc_hex = hex::encode(second);
+                        commit_verified_v = Value::Bool(calc_hex == *expected_commit);
+                    }
+                }
+            }
         }
     }
-    let ann = one_bound(&s, "SELECT leap_direction, transfer_step FROM bitcoin_annotations WHERE ckb_transaction_id = $1 LIMIT 1", &[int(txid_i)]).await;
+
+    let mut addr_ids: Vec<String> = in_cells
+        .iter()
+        .chain(out_cells.iter())
+        .map(|c| get_str(c, "address_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    addr_ids.sort();
+    addr_ids.dedup();
+    let udt_ths: Vec<String> = in_cells
+        .iter()
+        .chain(out_cells.iter())
+        .map(|c| get_str(c, "type_hash"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    let (btc_by_ckb_addr, udt_meta) = tokio::join!(
+        async {
+            if addr_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    &s,
+                    "SELECT DISTINCT ON (bv.address_id) bv.address_id, ba.address_hash FROM bitcoin_vouts bv JOIN bitcoin_addresses ba ON ba.id = bv.bitcoin_address_id WHERE bv.address_id = ANY($1) ORDER BY bv.address_id, bv.id ASC",
+                    &[int_list(&addr_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "address_id"), get_str(&r, "address_hash")))
+                .collect()
+            }
+        },
+        async {
+            if udt_ths.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    &s,
+                    "SELECT type_hash, symbol, decimal FROM udts WHERE type_hash = ANY($1) AND published = true",
+                    &[text_list(&udt_ths)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "type_hash"), r))
+                .collect()
+            }
+        },
+    );
+
+    let mut per_addr: std::collections::BTreeMap<String, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    let mut norm_in: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    let mut norm_out: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for c in &in_cells {
+        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "normal".into());
+        if ct == "normal" {
+            *norm_in.entry(get_str(c, "address_id")).or_default() += decimal_to_f64(c, "capacity");
+        }
+    }
+    for c in &out_cells {
+        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_else(|| "normal".into());
+        if ct == "normal" {
+            *norm_out.entry(get_str(c, "address_id")).or_default() += decimal_to_f64(c, "capacity");
+        }
+    }
+    let norm_keys: std::collections::BTreeSet<String> =
+        norm_in.keys().chain(norm_out.keys()).cloned().collect();
+    for k in norm_keys {
+        let diff = norm_out.get(&k).copied().unwrap_or(0.0) - norm_in.get(&k).copied().unwrap_or(0.0);
+        per_addr.entry(k).or_default().push(serde_json::json!({
+            "capacity": format_rails_float_str(diff),
+            "cell_type": "normal",
+        }));
+    }
+    let mut udt_in: std::collections::HashMap<(String, String, String), (f64, f64)> =
+        std::collections::HashMap::new();
+    let mut udt_out: std::collections::HashMap<(String, String, String), (f64, f64)> =
+        std::collections::HashMap::new();
+    for (cells, map) in [(&in_cells, &mut udt_in), (&out_cells, &mut udt_out)] {
+        for c in cells {
+            let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if matches!(
+                ct.as_str(),
+                "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
+            ) {
+                let e = map
+                    .entry((get_str(c, "address_id"), get_str(c, "type_hash"), ct))
+                    .or_default();
+                e.0 += decimal_to_f64(c, "capacity");
+                e.1 += decimal_to_f64(c, "udt_amount");
+            }
+        }
+    }
+    let udt_keys: std::collections::BTreeSet<(String, String, String)> =
+        udt_in.keys().chain(udt_out.keys()).cloned().collect();
+    for k in udt_keys {
+        let (ci, ai) = udt_in.get(&k).copied().unwrap_or((0.0, 0.0));
+        let (co, ao) = udt_out.get(&k).copied().unwrap_or((0.0, 0.0));
+        let u = udt_meta.get(&k.1);
+        per_addr.entry(k.0.clone()).or_default().push(serde_json::json!({
+            "capacity": format_rails_float_str(co - ci),
+            "cell_type": k.2,
+            "udt_info": {
+                "symbol": u.map(|x| get_str(x, "symbol")).unwrap_or_default(),
+                "decimal": u.map(|x| get_str(x, "decimal")).unwrap_or_default(),
+                "type_hash": k.1,
+                "amount": format!("{:.6}", ao - ai),
+            },
+        }));
+    }
+    let mut transfers: Vec<Value> = Vec::new();
+    for (aid, tlist) in per_addr {
+        if let Some(btc_addr) = btc_by_ckb_addr.get(&aid) {
+            transfers.push(serde_json::json!({
+                "address": btc_addr,
+                "transfers": tlist,
+            }));
+        }
+    }
+
+    let leap_dir = ann
+        .as_ref()
+        .and_then(|a| a.get("leap_direction"))
+        .and_then(|v| enum_name("leap_direction", v).or_else(|| Some(v.clone())))
+        .unwrap_or(Value::Null);
+    let step = ann
+        .as_ref()
+        .and_then(|a| a.get("transfer_step"))
+        .and_then(|v| enum_name("transfer_step", v).or_else(|| Some(v.clone())))
+        .unwrap_or(Value::Null);
+
     let resp = json(serde_json::json!({"data": {
-        "txid": txid_v, "confirmations": conf_v, "commitment": commit_v,
-        "leap_direction": ann.as_ref().and_then(|a| a.get("leap_direction").cloned()).unwrap_or(Value::Null),
-        "transfer_step": ann.as_ref().and_then(|a| a.get("transfer_step").cloned()).unwrap_or(Value::Null),
-        "transfers": transfers, "commitment_verified": Value::Null,
+        "txid": txid_v,
+        "confirmations": conf_v,
+        "commitment": commit_v,
+        "leap_direction": leap_dir,
+        "transfer_step": step,
+        "transfers": transfers,
+        "commitment_verified": commit_verified_v,
     }}));
     with_cache_control(resp, "max-age=10, public, must-revalidate")
 }
@@ -1027,16 +1440,10 @@ async fn nft_collections(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
     }
 }
 async fn nft_collection_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    // id may be script hash (0x..) or numeric id
-    if let Some(r) = one_bound(&s, "SELECT c.* FROM token_collections c LEFT JOIN type_scripts ts ON ts.id = c.type_script_id WHERE ts.script_hash = $1 OR ts.script_hash = $2 OR c.id = $3 LIMIT 1", &[txt(&format!("0x{}", id.trim_start_matches("0x"))), txt(id.trim_start_matches("0x")), int(id.parse().unwrap_or(-1))]).await {
-        return json(v2_data(token_collection_item(&r)));
+    match find_token_collection(&s, &id).await {
+        Some(c) => json(token_collection_as_json(&s, &c).await),
+        None => notfound(),
     }
-    e2(
-        2001,
-        "token collection not found",
-        "No token collection found by given script hash or id",
-        404,
-    )
 }
 async fn nft_holders(
     State(s): State<AppState>,
@@ -1064,18 +1471,94 @@ async fn nft_holders(
         json(v2_list(items, total, per))
     }
 }
-async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    nft_items_index_impl(&s, &q, None).await
+fn pagy_series(page: i64, pages: i64) -> Vec<Value> {
+    if pages <= 0 {
+        return vec![];
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let push_page = |out: &mut Vec<Value>, p: i64| {
+        if p == page {
+            out.push(Value::String(p.to_string()));
+        } else {
+            out.push(Value::Number(p.into()));
+        }
+    };
+    if pages <= 10 {
+        for p in 1..=pages {
+            push_page(&mut out, p);
+        }
+        return out;
+    }
+    let start_w = (page - 4).max(1);
+    let end_w = (page + 4).min(pages);
+    if start_w > 1 {
+        push_page(&mut out, 1);
+        if start_w > 2 {
+            out.push(Value::String("gap".into()));
+        }
+    }
+    for p in start_w..=end_w {
+        push_page(&mut out, p);
+    }
+    if end_w < pages {
+        if end_w < pages - 1 {
+            out.push(Value::String("gap".into()));
+        }
+        push_page(&mut out, pages);
+    }
+    out
+}
+
+fn build_pagy_url(base_path: &str, raw_query: Option<&str>, q: &Q, page_val: &str) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut replaced = false;
+    if let Some(rq) = raw_query {
+        for seg in rq.split('&').filter(|x| !x.is_empty()) {
+            let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+            if k == "page" {
+                pairs.push(("page".to_string(), page_val.to_string()));
+                replaced = true;
+            } else {
+                pairs.push((k.to_string(), v.to_string()));
+            }
+        }
+    } else {
+        let mut keys: Vec<&String> = q.keys().collect();
+        keys.sort();
+        for k in keys {
+            if k == "page" {
+                pairs.push(("page".to_string(), page_val.to_string()));
+                replaced = true;
+            } else {
+                pairs.push((k.clone(), q[k].clone()));
+            }
+        }
+    }
+    if !replaced {
+        pairs.push(("page".to_string(), page_val.to_string()));
+    }
+    let qs: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{base_path}?{}", qs.join("&"))
+}
+
+async fn nft_items_index(
+    State(s): State<AppState>,
+    RawQuery(rq): RawQuery,
+    Query(q): Query<Q>,
+) -> Response {
+    nft_items_index_impl(&s, rq.as_deref(), &q, None).await
 }
 async fn coll_items_index(
     State(s): State<AppState>,
     Path(cid): Path<String>,
+    RawQuery(rq): RawQuery,
     Query(q): Query<Q>,
 ) -> Response {
-    nft_items_index_impl(&s, &q, Some(&cid)).await
+    nft_items_index_impl(&s, rq.as_deref(), &q, Some(&cid)).await
 }
 async fn nft_items_index_impl(
     s: &AppState,
+    raw_query: Option<&str>,
     q: &Q,
     path_coll_id: Option<&str>,
 ) -> Response {
@@ -1180,36 +1663,9 @@ async fn nft_items_index_impl(
     } else {
         Value::Null
     };
-    let page_url_for = |p: i64| -> String {
-        let mut parts: Vec<String> = q
-            .iter()
-            .filter(|(k, _)| k.as_str() != "page")
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        parts.sort();
-        parts.push(format!("page={p}"));
-        format!("{base_path}?{}", parts.join("&"))
-    };
-    let scaffold_url = {
-        let mut parts: Vec<String> = q
-            .iter()
-            .filter(|(k, _)| k.as_str() != "page")
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        parts.sort();
-        parts.push("page=__pagy_page__".to_string());
-        format!("{base_path}?{}", parts.join("&"))
-    };
-    let empty_page_url = {
-        let mut parts: Vec<String> = q
-            .iter()
-            .filter(|(k, _)| k.as_str() != "page")
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        parts.sort();
-        parts.push("page=".to_string());
-        format!("{base_path}?{}", parts.join("&"))
-    };
+    let page_url_for = |p: i64| build_pagy_url(&base_path, raw_query, q, &p.to_string());
+    let scaffold_url = build_pagy_url(&base_path, raw_query, q, "__pagy_page__");
+    let empty_page_url = build_pagy_url(&base_path, raw_query, q, "");
     let prev_url = prev
         .as_i64()
         .map(&page_url_for)
@@ -1222,15 +1678,7 @@ async fn nft_items_index_impl(
         Some(raw) => Value::String(raw.clone()),
         None => Value::Number(page.into()),
     };
-    let series: Vec<Value> = (1..=pages.min(9))
-        .map(|p| {
-            if p == page {
-                Value::String(p.to_string())
-            } else {
-                Value::Number(p.into())
-            }
-        })
-        .collect();
+    let series = pagy_series(page, pages);
     json(serde_json::json!({
         "data": items,
         "pagination": {
@@ -3288,7 +3736,8 @@ pub fn v2_router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_token_id_numeric;
+    use super::{build_pagy_url, extract_op_return_commitment, pagy_series, parse_token_id_numeric};
+    use serde_json::json;
 
     #[test]
     fn parses_256bit_decimal_and_hex_token_ids() {
@@ -3306,5 +3755,44 @@ mod tests {
         );
         assert_eq!(parse_token_id_numeric("NaN"), None);
         assert_eq!(parse_token_id_numeric(""), None);
+    }
+
+    #[test]
+    fn extracts_op_return_commitment_from_ascii_hex_bytea() {
+        let raw_ascii = format!(
+            "0x{}",
+            hex::encode("6a2021fdb26d8724e10d3ff65d0cccc41127eff592947278b9dae5854365b3a8f51f")
+        );
+        assert_eq!(
+            extract_op_return_commitment(&json!(raw_ascii)).as_deref(),
+            Some("21fdb26d8724e10d3ff65d0cccc41127eff592947278b9dae5854365b3a8f51f")
+        );
+    }
+
+    #[test]
+    fn builds_pagy_series_and_preserves_query_order() {
+        assert_eq!(
+            pagy_series(50, 252),
+            vec![
+                json!(1),
+                json!("gap"),
+                json!(46),
+                json!(47),
+                json!(48),
+                json!(49),
+                json!("50"),
+                json!(51),
+                json!(52),
+                json!(53),
+                json!(54),
+                json!("gap"),
+                json!(252),
+            ]
+        );
+        let q = std::collections::HashMap::new();
+        assert_eq!(
+            build_pagy_url("/api/v2/nft/items", Some("page=50&page_size=20"), &q, "1"),
+            "/api/v2/nft/items?page=1&page_size=20"
+        );
     }
 }

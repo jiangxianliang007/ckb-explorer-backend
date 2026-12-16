@@ -82,8 +82,36 @@ pub async fn connect_with_options(
     }
 }
 
+/// Decode Rails `CkbArrayHashType` binary format: 2-byte little-endian count (`S!`)
+/// followed by `count` fixed-size raw hashes (`chunk_bytes` = 32 for `uncle_block_hashes`, 5 for `proposals`).
+fn decode_ckb_array_hash(b: &[u8], chunk_bytes: usize) -> Value {
+    if b.is_empty() {
+        return Value::Array(vec![]);
+    }
+    if b.len() >= 2 {
+        let count = u16::from_le_bytes([b[0], b[1]]) as usize;
+        if b.len() == 2 + count * chunk_bytes {
+            let mut arr = Vec::with_capacity(count);
+            for i in 0..count {
+                let start = 2 + i * chunk_bytes;
+                let end = start + chunk_bytes;
+                arr.push(Value::String(format!("0x{}", hex::encode(&b[start..end]))));
+            }
+            return Value::Array(arr);
+        }
+    }
+    // Fallback for empty/non-packed fixture bytes
+    Value::String(format!("0x{}", hex::encode(b)))
+}
+
 /// Decode a PG `bytea` column according to legacy Rails ActiveRecord conventions.
 pub fn decode_bytea_col(name: &str, b: &[u8]) -> Value {
+    if name == "uncle_block_hashes" {
+        return decode_ckb_array_hash(b, 32);
+    }
+    if name == "proposals" {
+        return decode_ckb_array_hash(b, 5);
+    }
     if UTF8_TEXT_BYTEA_COLS.contains(&name) {
         return match std::str::from_utf8(b) {
             Ok(s) => Value::String(s.to_string()),
@@ -378,6 +406,27 @@ mod tests {
         assert_eq!(
             decode_bytea_col("block_hash", &raw_hash),
             Value::String(ascii_hash.to_string())
+        );
+    }
+
+    #[test]
+    fn decodes_ckb_array_hash_columns() {
+        let mut packed = vec![0x01, 0x00];
+        packed.extend_from_slice(&[0xab; 32]);
+        assert_eq!(
+            decode_bytea_col("uncle_block_hashes", &packed),
+            serde_json::json!([format!("0x{}", "ab".repeat(32))])
+        );
+        assert_eq!(
+            decode_bytea_col("uncle_block_hashes", &[]),
+            serde_json::json!([])
+        );
+        let mut prop = vec![0x02, 0x00];
+        prop.extend_from_slice(&[0x11; 5]);
+        prop.extend_from_slice(&[0x22; 5]);
+        assert_eq!(
+            decode_bytea_col("proposals", &prop),
+            serde_json::json!(["0x1111111111", "0x2222222222"])
         );
     }
 }
