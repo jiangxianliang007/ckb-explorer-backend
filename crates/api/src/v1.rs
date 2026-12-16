@@ -790,7 +790,7 @@ async fn fetch_cell_enrichment(
     if !want_nrc_721_token_ths.is_empty() {
         let rows = all_bound(
             s,
-            "SELECT u.type_hash, nfc.symbol AS factory_symbol, nfc.code_hash AS nfc_code_hash, nfc.hash_type AS nfc_hash_type, nfc.args AS nfc_args, ua.nft_token_id, ua.decimal AS ua_decimal \
+            "SELECT u.type_hash, nfc.symbol AS factory_symbol, nfc.code_hash, nfc.hash_type AS nfc_hash_type, nfc.args AS nfc_args, ua.nft_token_id, ua.decimal AS ua_decimal \
              FROM udts u \
              LEFT JOIN nrc_factory_cells nfc ON nfc.id = u.nrc_factory_cell_id \
              LEFT JOIN LATERAL (SELECT nft_token_id, decimal FROM udt_accounts WHERE udt_id = u.id LIMIT 1) ua ON true \
@@ -799,11 +799,12 @@ async fn fetch_cell_enrichment(
         )
         .await;
         // `nrc_factory_cells.code_hash` stores ASCII "0x..." bytes while `type_scripts.code_hash`
-        // uses `:ckb_hash` (32 raw bytes), so look up factory type_scripts via `hash_bytea_variants`.
+        // uses `:ckb_hash` (32 raw bytes); keep column named `code_hash` so `db::decode_bytea_col`
+        // decodes ASCII "0x..." properly, then match via `hash_bytea_variants`.
         let mut factory_script_hashes: std::collections::HashMap<(String, String, String), Value> =
             std::collections::HashMap::new();
         for r in &rows {
-            let ch = get_str(r, "nfc_code_hash");
+            let ch = get_str(r, "code_hash");
             let ht = get_str(r, "nfc_hash_type");
             let args = get_str(r, "nfc_args");
             if ch.is_empty() {
@@ -827,7 +828,7 @@ async fn fetch_cell_enrichment(
             let th = get_str(&r, "type_hash");
             let coll_th = factory_script_hashes
                 .get(&(
-                    get_str(&r, "nfc_code_hash"),
+                    get_str(&r, "code_hash"),
                     get_str(&r, "nfc_hash_type"),
                     get_str(&r, "nfc_args"),
                 ))

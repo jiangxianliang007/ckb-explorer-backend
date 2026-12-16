@@ -460,7 +460,7 @@ pub fn payload_script_for_hrp(hrp: &str, payload: &[u8]) -> Option<(Vec<u8>, u8,
                 0x01 => "5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8",
                 0x02 => {
                     if hrp == "ckb" {
-                        "d369597ff47f29fbc0d47d2e3775370d1250b85140c670e4718af5429340a953"
+                        "d369597ff47f29fbc0d47d2e3775370d1250b85140c670e4718af712983a2354"
                     } else {
                         "3419a1c09eb2567f6552ee7a8ecffd64155cffe0f1796e6e61ec088d740c1356"
                     }
@@ -611,5 +611,19 @@ mod tests {
         let lh_short = address_to_lock_hash(&short);
         assert!(lh_full.starts_with("0x") && lh_full.len() == 66, "{lh_full}");
         assert_eq!(lh_full, lh_short);
+
+        // Mainnet CKB2019 short ACP address (code_hash_index = 0x02)
+        let acp_short = "ckb1qyp2hqwd50g650e6ahu468hcc07wqdl3nh7sa2t46u";
+        let payload = bech32_decode(acp_short).expect("decode acp short");
+        let (ch, ht, args) = payload_script_for_hrp("ckb", &payload).expect("script");
+        assert_eq!(
+            hex::encode(&ch),
+            "d369597ff47f29fbc0d47d2e3775370d1250b85140c670e4718af712983a2354"
+        );
+        assert_eq!(ht, 1);
+        assert_eq!(
+            hex::encode(&args),
+            "ab81cda3d1aa3f3aedf95d1ef8c3fce037f19dfd"
+        );
     }
 }
