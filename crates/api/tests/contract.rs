@@ -72,7 +72,8 @@ async fn v1_header_enforcement() {
     let r = app().oneshot(plain("GET", "/api/v1/blocks")).await.unwrap();
     assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let v = body_json(r).await;
-    assert_eq!(v["errors"][0]["code"], 1001);
+    assert_eq!(v[0]["code"], 1001);
+    assert!(v[0].get("href").is_none());
     let req = Request::builder()
         .method("GET")
         .uri("/api/v1/blocks")
@@ -82,7 +83,7 @@ async fn v1_header_enforcement() {
         .unwrap();
     let r = app().oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_ACCEPTABLE);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 1002);
+    assert_eq!(body_json(r).await[0]["code"], 1002);
     // V2 has no such check
     let r = app()
         .oneshot(plain("GET", "/api/v2/pending_transactions/count"))
@@ -179,12 +180,21 @@ async fn duplicate_slashes_and_etag_304_and_statistics_defaults() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    let etag_header = r
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
     let raw = body_text(r).await;
-    // Exact key order matching Rails FastJsonapi StatisticSerializer so cross-stack MD5 ETags align.
+    // Exact key order matching Rails FastJsonapi StatisticSerializer so cross-stack Rack 2.2 SHA-256 ETags align.
     assert_eq!(
         raw,
         r#"{"data":{"id":null,"type":"statistic","attributes":{"tip_block_number":0,"created_at_unixtimestamp":"0"}}}"#
     );
+    use sha2::{Digest as _, Sha256};
+    let expected_etag = format!("W/\"{}\"", &hex::encode(Sha256::digest(raw.as_bytes()))[..32]);
+    assert_eq!(etag_header, expected_etag);
 
     let r = app()
         .oneshot(v1_req("GET", "/api/v1/statistics"))
@@ -208,9 +218,37 @@ async fn duplicate_slashes_and_etag_304_and_statistics_defaults() {
         .as_str()
         .unwrap()
         .contains("page=__pagy_page__"));
+    assert!(v["pagination"]["prev_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("page="));
+    assert!(v["pagination"]["next_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("page="));
+    assert_eq!(v["pagination"]["vars"]["page"], "1");
     assert_eq!(v["pagination"]["vars"]["page_param"], "page");
     assert_eq!(v["pagination"]["vars"]["overflow"], "empty_page");
+    assert!(v["pagination"]["vars"]["metadata"].is_array());
     assert!(v["pagination"]["series"].is_array());
+
+    // /api/v1/addresses/:id 404 returns Cache-Control + bare error array (matching Rails AddressesController#show)
+    let r = app()
+        .oneshot(v1_req(
+            "GET",
+            &format!("/api/v1/addresses/0x{}", "11".repeat(32)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=10, public, must-revalidate, stale-while-revalidate=10")
+    );
+    let err_v = body_json(r).await;
+    assert_eq!(err_v[0]["code"], 1010);
 }
 #[tokio::test]
 async fn v1_validation_errors() {
@@ -219,30 +257,30 @@ async fn v1_validation_errors() {
         .await
         .unwrap();
     assert_eq!(r.status(), 422);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 1003);
+    assert_eq!(body_json(r).await[0]["code"], 1003);
     let hash = format!("0x{}", "ab".repeat(32));
     let r = app()
         .oneshot(v1_req("GET", &format!("/api/v1/blocks/{hash}")))
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 1004);
+    assert_eq!(body_json(r).await[0]["code"], 1004);
     let r = app()
         .oneshot(v1_req("GET", "/api/v1/transactions/xyz"))
         .await
         .unwrap();
     assert_eq!(r.status(), 422);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 1005);
+    assert_eq!(body_json(r).await[0]["code"], 1005);
     let r = app()
         .oneshot(v1_req("GET", "/api/v1/statistics/bogus"))
         .await
         .unwrap();
-    assert_eq!(body_json(r).await["errors"][0]["code"], 1019);
+    assert_eq!(body_json(r).await[0]["code"], 1019);
     let r = app()
         .oneshot(v1_req("GET", "/api/v1/nets/bogus"))
         .await
         .unwrap();
-    assert_eq!(body_json(r).await["errors"][0]["code"], 1020);
+    assert_eq!(body_json(r).await[0]["code"], 1020);
 }
 #[tokio::test]
 async fn v1_skip_header_routes() {
@@ -288,7 +326,7 @@ async fn v2_portfolio_jwt_flow_no_db() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 2006);
+    assert_eq!(body_json(r).await[0]["code"], 2006);
     // session with non-hex message -> 2003
     let req = Request::builder()
         .method("POST")
@@ -300,7 +338,7 @@ async fn v2_portfolio_jwt_flow_no_db() {
         .unwrap();
     let r = app().oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 2003);
+    assert_eq!(body_json(r).await[0]["code"], 2003);
     // valid session -> jwt
     let req = Request::builder()
         .method("POST")
@@ -332,7 +370,7 @@ async fn v2_fiber_and_das_and_csv() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body_json(r).await["errors"][0]["code"], 2011);
+    assert_eq!(body_json(r).await[0]["code"], 2011);
     let req = Request::builder()
         .method("POST")
         .uri("/api/v2/das_accounts")

@@ -141,6 +141,27 @@ async fn pg_address_udt_cells() {
     let v = j(r).await;
     assert_eq!(v["data"]["attributes"]["balance"], "10000000000");
     assert_eq!(v["data"]["attributes"]["is_special"], "false");
+    // address live cells (CellOutputSerializer shape)
+    let r = app
+        .clone()
+        .oneshot(v1(&format!(
+            "/api/v1/address_live_cells/{lock}?page=1&page_size=10&sort=capacity.desc"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let a = &v["data"][0]["attributes"];
+    assert_eq!(a["block_number"], "1");
+    assert_eq!(a["capacity"], "7000000000.0");
+    assert!(a["cell_index"].is_number());
+    assert_eq!(a["data"], "0xdeadbeef");
+    assert!(a["lock_script"]["code_hash"].is_string());
+    assert!(a["tags"].is_array());
+    assert_eq!(a["extra_info"]["type"], "ckb");
+    assert!(a.get("address_id").is_none());
+    assert!(a.get("lock_script_id").is_none());
+
     // udt by type hash, udt_type enum rendered as string name
     let r = app
         .clone()

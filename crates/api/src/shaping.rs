@@ -395,6 +395,7 @@ pub fn enum_name(col: &str, v: &Value) -> Option<Value> {
         "received_tx_fee_status" => ["pending", "calculated"].get(n as usize),
         "transfer_step" => ["isomorphic", "unlock"].get(n as usize),
         "leap_direction" => ["in", "withinBTC", "leapoutBTC"].get(n as usize),
+        "bitcoin_vout_status" => ["bound", "unbound", "binding", "normal"].get(n as usize),
         _ => None,
     }?;
     Some(Value::String((*name).to_string()))

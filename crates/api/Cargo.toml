@@ -22,11 +22,10 @@ uuid.workspace = true
 jsonwebtoken.workspace = true
 csv.workspace = true
 hex.workspace = true
-md-5.workspace = true
+sha2.workspace = true
 bigdecimal.workspace = true
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
 k256.workspace = true
-sha2.workspace = true
 wiremock = "0.6"

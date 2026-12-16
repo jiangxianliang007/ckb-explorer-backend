@@ -20,6 +20,7 @@ const UTF8_TEXT_BYTEA_COLS: &[&str] = &[
     "address_hash",
     "issuer_address",
     "txid",
+    "consumed_txid",
     "miner_hash",
 ];
 

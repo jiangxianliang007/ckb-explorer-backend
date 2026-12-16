@@ -314,33 +314,12 @@ async fn txs_preview_json(
             .get("is_cellbase")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let ((is_rgb, is_btc, rgb_txid, rgb_step), ins, outs) = tokio::join!(
+        let ((is_rgb, is_btc, rgb_txid, rgb_step), (ins_preview, ins_count), (outs_preview, outs_count)) = tokio::join!(
             tx_rgb_flags_pub(s, txid),
-            display_cells(s, r, true),
-            display_cells(s, r, false),
+            display_cells_paged(s, r, true, Some((10, 0))),
+            display_cells_paged(s, r, false, Some((10, 0))),
         );
-        let ins_count = if is_cellbase {
-            1
-        } else {
-            ins.as_array().map(|a| a.len() as i64).unwrap_or(0)
-        };
-        let outs_count = outs.as_array().map(|a| a.len() as i64).unwrap_or(0);
-        let ins_preview = Value::Array(
-            ins.as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .take(10)
-                .collect(),
-        );
-        let outs_preview = Value::Array(
-            outs.as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .take(10)
-                .collect(),
-        );
+        let ins_count = if is_cellbase { 1 } else { ins_count };
         let income = if with_income {
             r.get("ab_income")
                 .and_then(|v| match v {
@@ -402,23 +381,604 @@ fn i64_or_zero(m: &Map<String, Value>, k: &str) -> i64 {
     get_str(m, k).parse().unwrap_or(0)
 }
 
+struct CellEnrichment {
+    lock_scripts: std::collections::HashMap<String, Map<String, Value>>,
+    type_scripts: std::collections::HashMap<String, Map<String, Value>>,
+    deployed_ids: std::collections::HashSet<String>,
+    bitcoin_vouts: std::collections::HashMap<String, Map<String, Value>>,
+    udts_by_type_hash: std::collections::HashMap<String, Map<String, Value>>,
+    collections_by_sn: std::collections::HashMap<String, Map<String, Value>>,
+    token_items_by_ts: std::collections::HashMap<String, Map<String, Value>>,
+    cell_data: std::collections::HashMap<String, String>,
+    omiga_infos: std::collections::HashMap<(String, String, String), Map<String, Value>>,
+}
+
+fn script_to_node(r: &Map<String, Value>) -> Value {
+    serde_json::json!({
+        "args": r.get("args").cloned().unwrap_or(Value::Null),
+        "code_hash": r.get("code_hash").cloned().unwrap_or(Value::Null),
+        "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn cell_type_str(co: &Map<String, Value>) -> String {
+    co.get("cell_type")
+        .and_then(|v| enum_name("cell_type", v).or_else(|| Some(v.clone())))
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| "normal".to_string())
+}
+
+fn compute_cell_tags(
+    cfg: &ckb_explorer_core::Config,
+    lock_script: Option<&Map<String, Value>>,
+    is_deployed: bool,
+) -> Value {
+    let mut tags: Vec<Value> = Vec::new();
+    let (code_hash, hash_type, args) = if let Some(ls) = lock_script {
+        (
+            get_str(ls, "code_hash"),
+            get_str(ls, "hash_type"),
+            get_str(ls, "args"),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    if let Some(fh) = cfg.fiber_funding_code_hash.as_deref() {
+        if !fh.is_empty() && code_hash == fh {
+            tags.push(Value::String("fiber".into()));
+        }
+    }
+    if is_deployed {
+        tags.push(Value::String("deployment".into()));
+    }
+    let is_multisig = (cfg.multisig_code_hash.as_deref() == Some(code_hash.as_str())
+        && hash_type == "data1")
+        || (cfg.secp_multisig_cell_type_hash.as_deref() == Some(code_hash.as_str())
+            && hash_type == "type");
+    if is_multisig {
+        tags.push(Value::String("multisig".into()));
+        if args.len() == (28 * 2) + 2 {
+            tags.push(Value::String("multisig_time_lock".into()));
+        }
+    }
+    if hash_type == "type" && cfg.btc_time_code_hash.iter().any(|h| h == &code_hash) {
+        tags.push(Value::String("btc_time_lock".into()));
+    }
+    Value::Array(tags)
+}
+
+async fn fetch_cell_enrichment(
+    s: &AppState,
+    cells: &[&Map<String, Value>],
+    always_load_cell_data: bool,
+) -> CellEnrichment {
+    let mut cell_ids = Vec::new();
+    let mut ls_ids = Vec::new();
+    let mut ts_ids = Vec::new();
+    let mut udt_type_hashes = Vec::new();
+    let mut spore_cluster_sns = Vec::new();
+    let mut spore_item_ts_ids = Vec::new();
+    let mut data_cell_ids = Vec::new();
+    let mut want_omiga_info = false;
+
+    for co in cells {
+        let cid = get_str(co, "id");
+        if !cid.is_empty() {
+            cell_ids.push(cid.clone());
+        }
+        let lsid = get_str(co, "lock_script_id");
+        if !lsid.is_empty() {
+            ls_ids.push(lsid);
+        }
+        let tsid = get_str(co, "type_script_id");
+        if !tsid.is_empty() {
+            ts_ids.push(tsid.clone());
+        }
+        let ct = cell_type_str(co);
+        match ct.as_str() {
+            "udt" | "xudt" | "xudt_compatible" | "ssri" | "omiga_inscription" => {
+                let th = get_str(co, "type_hash");
+                if !th.is_empty() {
+                    udt_type_hashes.push(th);
+                }
+            }
+            "spore_cluster" => {
+                let th = get_str(co, "type_hash");
+                if !th.is_empty() {
+                    spore_cluster_sns.push(th);
+                }
+            }
+            "spore_cell" | "did_cell" => {
+                if !tsid.is_empty() {
+                    spore_item_ts_ids.push(tsid);
+                }
+                if !cid.is_empty() {
+                    data_cell_ids.push(cid.clone());
+                }
+            }
+            "omiga_inscription_info" => {
+                want_omiga_info = true;
+            }
+            _ => {}
+        }
+        if always_load_cell_data && !cid.is_empty() {
+            data_cell_ids.push(cid);
+        }
+    }
+
+    let ls_fut = async {
+        if ls_ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT id, args, code_hash, hash_type FROM lock_scripts WHERE id = ANY($1)",
+            &[int_list(&ls_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "id"), r))
+        .collect()
+    };
+    let ts_fut = async {
+        if ts_ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT id, args, code_hash, hash_type FROM type_scripts WHERE id = ANY($1)",
+            &[int_list(&ts_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "id"), r))
+        .collect()
+    };
+    let deployed_fut = async {
+        if cell_ids.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        all_bound(
+            s,
+            "SELECT deployed_cell_output_id FROM contracts WHERE deployed_cell_output_id = ANY($1)",
+            &[int_list(&cell_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| get_str(&r, "deployed_cell_output_id"))
+        .collect()
+    };
+    let vouts_fut = async {
+        if cell_ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT bv.cell_output_id, bv.index, bv.status, bt.txid, ba.address_hash, cbt.txid AS consumed_txid FROM bitcoin_vouts bv JOIN bitcoin_transactions bt ON bt.id = bv.bitcoin_transaction_id LEFT JOIN bitcoin_addresses ba ON ba.id = bv.bitcoin_address_id LEFT JOIN bitcoin_transactions cbt ON cbt.id = bv.consumed_by_id WHERE bv.cell_output_id = ANY($1)",
+            &[int_list(&cell_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "cell_output_id"), r))
+        .collect()
+    };
+    let udts_fut = async {
+        if udt_type_hashes.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT type_hash, symbol, full_name, decimal, published FROM udts WHERE type_hash = ANY($1)",
+            &[text_list(&udt_type_hashes)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "type_hash"), r))
+        .collect()
+    };
+    let colls_fut = async {
+        if spore_cluster_sns.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT sn, name FROM token_collections WHERE sn = ANY($1)",
+            &[text_list(&spore_cluster_sns)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "sn"), r))
+        .collect()
+    };
+    let items_fut = async {
+        if spore_item_ts_ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT ti.type_script_id, ti.token_id, tc.name AS cluster_name, tc.sn AS collection_sn FROM token_items ti LEFT JOIN token_collections tc ON tc.id = ti.collection_id WHERE ti.type_script_id = ANY($1)",
+            &[int_list(&spore_item_ts_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| (get_str(&r, "type_script_id"), r))
+        .collect()
+    };
+    let data_fut = async {
+        if data_cell_ids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        all_bound(
+            s,
+            "SELECT cell_output_id, data FROM cell_data WHERE cell_output_id = ANY($1)",
+            &[int_list(&data_cell_ids)],
+        )
+        .await
+        .into_iter()
+        .map(|r| {
+            let cid = get_str(&r, "cell_output_id");
+            let d = get_str(&r, "data");
+            (cid, if d.is_empty() { "0x".to_string() } else { d })
+        })
+        .collect()
+    };
+
+    let (
+        lock_scripts,
+        type_scripts,
+        deployed_ids,
+        bitcoin_vouts,
+        udts_by_type_hash,
+        collections_by_sn,
+        token_items_by_ts,
+        cell_data,
+    ) = tokio::join!(
+        ls_fut,
+        ts_fut,
+        deployed_fut,
+        vouts_fut,
+        udts_fut,
+        colls_fut,
+        items_fut,
+        data_fut
+    );
+
+    let mut omiga_infos = std::collections::HashMap::new();
+    if want_omiga_info {
+        let rows = all(
+            s,
+            "SELECT code_hash, hash_type, args, symbol, name, decimal FROM omiga_inscription_infos LIMIT 5000",
+        )
+        .await;
+        for r in rows {
+            let k = (
+                get_str(&r, "code_hash"),
+                get_str(&r, "hash_type"),
+                get_str(&r, "args"),
+            );
+            omiga_infos.insert(k, r);
+        }
+    }
+
+    CellEnrichment {
+        lock_scripts,
+        type_scripts,
+        deployed_ids,
+        bitcoin_vouts,
+        udts_by_type_hash,
+        collections_by_sn,
+        token_items_by_ts,
+        cell_data,
+        omiga_infos,
+    }
+}
+
+fn udt_amount_str(co: &Map<String, Value>) -> String {
+    let raw = get_str(co, "udt_amount");
+    if raw.is_empty() {
+        String::new()
+    } else {
+        trim_decimal_str(&raw)
+    }
+}
+
+fn build_udt_info_val(co: &Map<String, Value>, enr: &CellEnrichment) -> Value {
+    let th = get_str(co, "type_hash");
+    let udt = enr.udts_by_type_hash.get(&th);
+    hash_value_to_s(serde_json::json!({
+        "symbol": udt.and_then(|u| u.get("symbol")).cloned().unwrap_or(Value::Null),
+        "amount": udt_amount_str(co),
+        "decimal": udt.and_then(|u| u.get("decimal")).cloned().unwrap_or(Value::Null),
+        "type_hash": co.get("type_hash").cloned().unwrap_or(Value::Null),
+        "published": udt.and_then(|u| u.get("published")).and_then(|v| v.as_bool()).unwrap_or(false),
+    }))
+}
+
+fn build_cota_info_val(co: &Map<String, Value>, code_hash: &str) -> Value {
+    hash_value_to_s(serde_json::json!({
+        "symbol": "",
+        "amount": udt_amount_str(co),
+        "decimal": "",
+        "type_hash": co.get("type_hash").cloned().unwrap_or(Value::Null),
+        "published": "true",
+        "code_hash": code_hash,
+    }))
+}
+
+fn build_dob_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment, include_data: bool) -> Value {
+    let mut info = if ct == "spore_cluster" {
+        let th = get_str(co, "type_hash");
+        let tc = enr.collections_by_sn.get(&th);
+        hash_value_to_s(serde_json::json!({
+            "cluster_name": tc.and_then(|c| c.get("name")).cloned().unwrap_or(Value::Null),
+            "published": tc.is_some(),
+            "type_hash": co.get("type_hash").cloned().unwrap_or(Value::Null),
+        }))
+    } else {
+        let tsid = get_str(co, "type_script_id");
+        if let Some(ti) = enr.token_items_by_ts.get(&tsid) {
+            hash_value_to_s(serde_json::json!({
+                "cluster_name": ti.get("cluster_name").cloned().unwrap_or(Value::Null),
+                "token_id": ti.get("token_id").cloned().unwrap_or(Value::Null),
+                "collection": {
+                    "type_hash": ti.get("collection_sn").cloned().unwrap_or(Value::Null),
+                },
+                "published": true,
+            }))
+        } else {
+            serde_json::json!({})
+        }
+    };
+    if include_data && matches!(ct, "did_cell" | "spore_cell") {
+        let cid = get_str(co, "id");
+        let d = enr
+            .cell_data
+            .get(&cid)
+            .cloned()
+            .unwrap_or_else(|| "0x".to_string());
+        if let Value::Object(ref mut m) = info {
+            m.insert("data".into(), Value::String(d));
+        }
+    }
+    info
+}
+
+fn build_omiga_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment) -> Value {
+    if ct == "omiga_inscription_info" {
+        let tsid = get_str(co, "type_script_id");
+        let info = enr.type_scripts.get(&tsid).and_then(|ts| {
+            let k = (
+                get_str(ts, "code_hash"),
+                get_str(ts, "hash_type"),
+                get_str(ts, "args"),
+            );
+            enr.omiga_infos.get(&k)
+        });
+        hash_value_to_s(serde_json::json!({
+            "symbol": info.and_then(|i| i.get("symbol")).cloned().unwrap_or(Value::Null),
+            "name": info.and_then(|i| i.get("name")).cloned().unwrap_or(Value::Null),
+            "decimal": info.and_then(|i| i.get("decimal")).cloned().unwrap_or(Value::Null),
+            "amount": 0,
+        }))
+    } else {
+        let th = get_str(co, "type_hash");
+        let udt = enr.udts_by_type_hash.get(&th);
+        hash_value_to_s(serde_json::json!({
+            "symbol": udt.and_then(|u| u.get("symbol")).cloned().unwrap_or(Value::Null),
+            "name": udt.and_then(|u| u.get("full_name")).cloned().unwrap_or(Value::Null),
+            "decimal": udt.and_then(|u| u.get("decimal")).cloned().unwrap_or(Value::Null),
+            "amount": udt_amount_str(co),
+            "type_hash": co.get("type_hash").cloned().unwrap_or(Value::Null),
+        }))
+    }
+}
+
+fn merge_display_cell_extras(
+    obj: &mut Map<String, Value>,
+    co: &Map<String, Value>,
+    enr: &CellEnrichment,
+    cfg: &ckb_explorer_core::Config,
+    is_output: bool,
+) {
+    let ct = cell_type_str(co);
+    match ct.as_str() {
+        "udt" => {
+            let info = build_udt_info_val(co, enr);
+            obj.insert("udt_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "xudt" => {
+            let info = build_udt_info_val(co, enr);
+            obj.insert("xudt_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "xudt_compatible" => {
+            let info = build_udt_info_val(co, enr);
+            obj.insert("xudt_compatible_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "ssri" => {
+            let info = build_udt_info_val(co, enr);
+            obj.insert("ssri_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "cota_registry" if is_output => {
+            let info = build_cota_info_val(co, &cfg.cota_registry_code_hash);
+            obj.insert("cota_registry_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "cota_regular" if is_output => {
+            let info = build_cota_info_val(co, &cfg.cota_regular_code_hash);
+            obj.insert("cota_regular_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "spore_cluster" | "spore_cell" | "did_cell" => {
+            let info = build_dob_info_val(co, &ct, enr, true);
+            obj.insert("dob_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "omiga_inscription_info" | "omiga_inscription" => {
+            let info = build_omiga_info_val(co, &ct, enr);
+            obj.insert("omiga_inscription_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        _ => {}
+    }
+    let cid = get_str(co, "id");
+    if let Some(bv) = enr.bitcoin_vouts.get(&cid) {
+        let status_val = bv
+            .get("status")
+            .and_then(|v| enum_name("bitcoin_vout_status", v).or_else(|| Some(v.clone())))
+            .unwrap_or(Value::String("bound".into()));
+        obj.insert(
+            "rgb_info".into(),
+            hash_value_to_s(serde_json::json!({
+                "txid": bv.get("txid").cloned().unwrap_or(Value::Null),
+                "index": bv.get("index").cloned().unwrap_or(Value::Null),
+                "address": bv.get("address_hash").cloned().unwrap_or(Value::Null),
+                "status": status_val,
+                "consumed_txid": bv.get("consumed_txid").cloned().unwrap_or(Value::Null),
+            })),
+        );
+    }
+}
+
+fn cell_output_serializer_attrs(
+    co: &Map<String, Value>,
+    enr: &CellEnrichment,
+    block_numbers: &std::collections::HashMap<String, String>,
+    cfg: &ckb_explorer_core::Config,
+) -> Value {
+    let cid = get_str(co, "id");
+    let ct = cell_type_str(co);
+    let lsid = get_str(co, "lock_script_id");
+    let tsid = get_str(co, "type_script_id");
+    let bid = get_str(co, "block_id");
+    let ls_row = enr.lock_scripts.get(&lsid);
+    let lock_script = ls_row.map(script_to_node).unwrap_or(Value::Null);
+    let type_script = enr
+        .type_scripts
+        .get(&tsid)
+        .map(script_to_node)
+        .unwrap_or(Value::Null);
+    let tags = compute_cell_tags(cfg, ls_row, enr.deployed_ids.contains(&cid));
+    let cap_str = decimal_capacity_str(co, "capacity");
+    let data = enr
+        .cell_data
+        .get(&cid)
+        .cloned()
+        .unwrap_or_else(|| "0x".to_string());
+    let block_number = block_numbers.get(&bid).cloned().unwrap_or_default();
+
+    let with_type = |mut v: Value, typ: &str| -> Value {
+        if let Value::Object(ref mut m) = v {
+            m.insert("type".into(), Value::String(typ.to_string()));
+        }
+        v
+    };
+    let extra_info = match ct.as_str() {
+        "normal" => serde_json::json!({ "type": "ckb", "capacity": cap_str }),
+        "udt" => with_type(build_udt_info_val(co, enr), "udt"),
+        "xudt" => with_type(build_udt_info_val(co, enr), "xudt"),
+        "xudt_compatible" => with_type(build_udt_info_val(co, enr), "xudt_compatible"),
+        "cota_registry" => with_type(build_cota_info_val(co, &cfg.cota_registry_code_hash), "cota"),
+        "cota_regular" => with_type(build_cota_info_val(co, &cfg.cota_regular_code_hash), "cota"),
+        "spore_cluster" | "spore_cell" | "did_cell" => {
+            with_type(build_dob_info_val(co, &ct, enr, false), "dob")
+        }
+        "omiga_inscription_info" | "omiga_inscription" => {
+            with_type(build_omiga_info_val(co, &ct, enr), "omiga_inscription")
+        }
+        "stablepp_pool" => serde_json::json!({ "type": "stablepp_pool", "capacity": cap_str }),
+        _ => Value::Null,
+    };
+
+    serde_json::json!({
+        "cell_type": ct,
+        "tx_hash": co.get("tx_hash").cloned().unwrap_or(Value::Null),
+        "cell_index": i64_or_zero(co, "cell_index"),
+        "type_hash": co.get("type_hash").cloned().unwrap_or(Value::Null),
+        "data": data,
+        "tags": tags,
+        "block_number": block_number,
+        "capacity": cap_str,
+        "occupied_capacity": trim_decimal_str(&get_str(co, "occupied_capacity")),
+        "block_timestamp": trim_decimal_str(&get_str(co, "block_timestamp")),
+        "type_script": type_script,
+        "lock_script": lock_script,
+        "extra_info": extra_info,
+    })
+}
+
 /// Fast indexed display_inputs / display_outputs loader (matches Rails `DisplayCells` shape).
-/// Uses `ORDER BY co.cell_index ASC` / `ORDER BY ci."index" ASC` so PostgreSQL always uses
-/// the `(ckb_transaction_id, cell_index, status)` and `(ckb_transaction_id, index)` indexes
-/// instead of scanning by primary key `id`.
+/// Supports optional SQL-level pagination (`LIMIT / OFFSET`) so giant 1,000+ cell txs only load
+/// the requested page while still returning the accurate total cell count.
 pub(crate) async fn display_cells(
     s: &AppState,
     tx: &Map<String, Value>,
     want_inputs: bool,
 ) -> Value {
+    display_cells_paged(s, tx, want_inputs, None).await.0
+}
+
+pub(crate) async fn display_cells_paged(
+    s: &AppState,
+    tx: &Map<String, Value>,
+    want_inputs: bool,
+    limit_offset: Option<(i64, i64)>,
+) -> (Value, i64) {
     let txid: i64 = get_str(tx, "id").parse().unwrap_or(-1);
+    let is_cellbase = tx
+        .get("is_cellbase")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let block_num: i64 = get_str(tx, "block_number").parse().unwrap_or(0);
+
+    // Cellbase inputs: Rails `CkbTransactions::DisplayCells#cellbase_display_inputs`
+    if is_cellbase && want_inputs {
+        let target_num = if block_num >= 11 { block_num - 11 } else { 0 };
+        let item = hash_value_to_s(serde_json::json!({
+            "id": Value::Null,
+            "from_cellbase": true,
+            "capacity": Value::Null,
+            "occupied_capacity": Value::Null,
+            "address_hash": Value::Null,
+            "target_block_number": target_num,
+            "generated_tx_hash": tx.get("tx_hash").cloned().unwrap_or(Value::Null),
+        }));
+        let arr = match limit_offset {
+            Some((per, off)) if off > 0 || per <= 0 => vec![],
+            _ => vec![item],
+        };
+        return (Value::Array(arr), 1);
+    }
+
     if want_inputs {
-        let cis = all_bound(
-            s,
-            "SELECT ci.id, ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC",
-            &[int(txid)],
-        )
-        .await;
+        let (cis, total) = if let Some((per, offset)) = limit_offset {
+            let sql = format!(
+                "SELECT ci.id, ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC LIMIT {per} OFFSET {offset}"
+            );
+            let p1 = [int(txid)];
+            let p2 = [int(txid)];
+            let (rows, cnt) = tokio::join!(
+                all_bound(s, &sql, &p1),
+                count_bound(
+                    s,
+                    "SELECT count(*) AS c FROM cell_inputs WHERE ckb_transaction_id = $1",
+                    &p2,
+                ),
+            );
+            (rows, cnt)
+        } else {
+            let rows = all_bound(
+                s,
+                "SELECT ci.id, ci.previous_cell_output_id, ci.previous_tx_hash, ci.previous_index, ci.from_cell_base, ci.since, ci.block_id FROM cell_inputs ci WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC",
+                &[int(txid)],
+            )
+            .await;
+            let cnt = rows.len() as i64;
+            (rows, cnt)
+        };
         let prev_ids: Vec<String> = cis
             .iter()
             .map(|r| get_str(r, "previous_cell_output_id"))
@@ -430,7 +990,7 @@ pub(crate) async fn display_cells(
         } else {
             let pcos = all_bound(
                 s,
-                "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.type_script_id, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.id = ANY($1)",
+                "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.lock_script_id, co.type_script_id, co.type_hash, co.udt_amount, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.id = ANY($1)",
                 &[int_list(&prev_ids)],
             )
             .await;
@@ -441,25 +1001,25 @@ pub(crate) async fn display_cells(
             .map(|r| get_str(r, "block_id"))
             .filter(|x| !x.is_empty())
             .collect();
-        let median_ts_map: std::collections::HashMap<String, i64> = if block_ids.is_empty() {
-            std::collections::HashMap::new()
-        } else {
-            all_bound(
-                s,
-                "SELECT id, median_timestamp FROM blocks WHERE id = ANY($1)",
-                &[int_list(&block_ids)],
-            )
-            .await
-            .into_iter()
-            .map(|r| (get_str(&r, "id"), i64_or_zero(&r, "median_timestamp")))
-            .collect()
-        };
-        let ts_ids: Vec<String> = prev_map
-            .values()
-            .map(|r| get_str(r, "type_script_id"))
-            .filter(|x| !x.is_empty())
-            .collect();
-        let ts_map = fetch_type_scripts_map(s, &ts_ids).await;
+        let pco_refs: Vec<&Map<String, Value>> = prev_map.values().collect();
+        let (median_ts_map, enr) = tokio::join!(
+            async {
+                if block_ids.is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    all_bound(
+                        s,
+                        "SELECT id, median_timestamp FROM blocks WHERE id = ANY($1)",
+                        &[int_list(&block_ids)],
+                    )
+                    .await
+                    .into_iter()
+                    .map(|r| (get_str(&r, "id"), i64_or_zero(&r, "median_timestamp")))
+                    .collect()
+                }
+            },
+            fetch_cell_enrichment(s, &pco_refs, false),
+        );
         let out: Vec<Value> = cis
             .iter()
             .map(|ci| {
@@ -475,14 +1035,22 @@ pub(crate) async fn display_cells(
                     "median_timestamp": median_ts,
                 });
                 let prev_id = get_str(ci, "previous_cell_output_id");
-                let raw_val = if let Some(pco) = prev_map.get(&prev_id) {
+                let mut raw_val = if let Some(pco) = prev_map.get(&prev_id) {
                     let tsid = get_str(pco, "type_script_id");
-                    let ts_val = ts_map.get(&tsid).cloned().unwrap_or(Value::Null);
-                    let cell_type = pco
-                        .get("cell_type")
-                        .and_then(|v| enum_name("cell_type", v).or_else(|| Some(v.clone())))
-                        .unwrap_or(Value::String("normal".into()));
-                    serde_json::json!({
+                    let lsid = get_str(pco, "lock_script_id");
+                    let cid = get_str(pco, "id");
+                    let ts_val = enr
+                        .type_scripts
+                        .get(&tsid)
+                        .map(script_to_node)
+                        .unwrap_or(Value::Null);
+                    let tags = compute_cell_tags(
+                        &s.cfg,
+                        enr.lock_scripts.get(&lsid),
+                        enr.deployed_ids.contains(&cid),
+                    );
+                    let cell_type = cell_type_str(pco);
+                    let mut v = serde_json::json!({
                         "id": i64_or_zero(pco, "id"),
                         "from_cellbase": from_cb,
                         "capacity": decimal_capacity_str(pco, "capacity"),
@@ -492,9 +1060,13 @@ pub(crate) async fn display_cells(
                         "cell_index": i64_or_zero(pco, "cell_index"),
                         "cell_type": cell_type,
                         "since": since_obj,
-                        "tags": Value::Array(vec![]),
+                        "tags": tags,
                         "type_script": ts_val,
-                    })
+                    });
+                    if let Value::Object(ref mut m) = v {
+                        merge_display_cell_extras(m, pco, &enr, &s.cfg, false);
+                    }
+                    v
                 } else {
                     serde_json::json!({
                         "from_cellbase": from_cb,
@@ -506,47 +1078,135 @@ pub(crate) async fn display_cells(
                         "since": since_obj,
                     })
                 };
+                if let Value::Object(m) = raw_val {
+                    raw_val = Value::Object(m);
+                }
                 hash_value_to_s(raw_val)
             })
             .collect();
-        return Value::Array(out);
+        return (Value::Array(out), total);
     }
 
-    let cos = all_bound(
-        s,
-        "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.consumed_by_id, co.type_script_id, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC",
-        &[int(txid)],
-    )
-    .await;
+    // Outputs (cellbase or normal)
+    let (cos, total) = if let Some((per, offset)) = limit_offset {
+        let sql = format!(
+            "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.consumed_by_id, co.lock_script_id, co.type_script_id, co.type_hash, co.udt_amount, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC LIMIT {per} OFFSET {offset}"
+        );
+        let p1 = [int(txid)];
+        let p2 = [int(txid)];
+        let (rows, cnt) = tokio::join!(
+            all_bound(s, &sql, &p1),
+            count_bound(
+                s,
+                "SELECT count(*) AS c FROM cell_outputs WHERE ckb_transaction_id = $1",
+                &p2,
+            ),
+        );
+        (rows, cnt)
+    } else {
+        let rows = all_bound(
+            s,
+            "SELECT co.id, co.capacity, co.occupied_capacity, co.cell_type, co.status, co.tx_hash, co.cell_index, co.consumed_by_id, co.lock_script_id, co.type_script_id, co.type_hash, co.udt_amount, a.address_hash FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint WHERE co.ckb_transaction_id = $1 ORDER BY co.cell_index ASC",
+            &[int(txid)],
+        )
+        .await;
+        let cnt = rows.len() as i64;
+        (rows, cnt)
+    };
     let consumed_ids: Vec<String> = cos
         .iter()
         .map(|r| get_str(r, "consumed_by_id"))
         .filter(|x| !x.is_empty())
         .collect();
-    let consumed_map: std::collections::HashMap<String, Value> = if consumed_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        all_bound(
-            s,
-            "SELECT id, tx_hash FROM ckb_transactions WHERE id = ANY($1)",
-            &[int_list(&consumed_ids)],
-        )
-        .await
-        .into_iter()
-        .map(|r| {
-            (
-                get_str(&r, "id"),
-                r.get("tx_hash").cloned().unwrap_or(Value::Null),
+    let consumed_fut = async {
+        if consumed_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            all_bound(
+                s,
+                "SELECT id, tx_hash FROM ckb_transactions WHERE id = ANY($1)",
+                &[int_list(&consumed_ids)],
             )
-        })
-        .collect()
+            .await
+            .into_iter()
+            .map(|r| {
+                (
+                    get_str(&r, "id"),
+                    r.get("tx_hash").cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect()
+        }
     };
-    let ts_ids: Vec<String> = cos
-        .iter()
-        .map(|r| get_str(r, "type_script_id"))
-        .filter(|x| !x.is_empty())
-        .collect();
-    let ts_map = fetch_type_scripts_map(s, &ts_ids).await;
+
+    if is_cellbase {
+        let target_num = if block_num >= 11 { block_num - 11 } else { 0 };
+        let target_blk_fut = async {
+            if block_num == 0 {
+                None
+            } else {
+                one_bound(
+                    s,
+                    "SELECT primary_reward, secondary_reward, proposal_reward, commit_reward FROM blocks WHERE number = $1 LIMIT 1",
+                    &[int(target_num)],
+                )
+                .await
+            }
+        };
+        let (consumed_map, target_blk) = tokio::join!(consumed_fut, target_blk_fut);
+        let reward_field = |k: &str| -> Value {
+            if block_num == 0 {
+                return Value::Null;
+            }
+            match target_blk.as_ref() {
+                Some(b) => {
+                    let raw = get_str(b, k);
+                    if raw.is_empty() {
+                        Value::String("0".into())
+                    } else {
+                        Value::String(trim_decimal_str(&raw))
+                    }
+                }
+                None => Value::String("0".into()),
+            }
+        };
+        let out: Vec<Value> = cos
+            .iter()
+            .map(|co| {
+                let status_str = co
+                    .get("status")
+                    .and_then(|v| enum_name("status", v))
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_else(|| "live".to_string());
+                let consumed_tx_hash = if status_str == "live" {
+                    Value::Null
+                } else {
+                    let cid = get_str(co, "consumed_by_id");
+                    consumed_map.get(&cid).cloned().unwrap_or(Value::Null)
+                };
+                hash_value_to_s(serde_json::json!({
+                    "id": i64_or_zero(co, "id"),
+                    "capacity": decimal_capacity_str(co, "capacity"),
+                    "occupied_capacity": i64_or_zero(co, "occupied_capacity"),
+                    "address_hash": co.get("address_hash").cloned().unwrap_or(Value::Null),
+                    "target_block_number": target_num,
+                    "base_reward": reward_field("primary_reward"),
+                    "commit_reward": reward_field("commit_reward"),
+                    "proposal_reward": reward_field("proposal_reward"),
+                    "secondary_reward": reward_field("secondary_reward"),
+                    "status": status_str,
+                    "consumed_tx_hash": consumed_tx_hash,
+                    "generated_tx_hash": co.get("tx_hash").cloned().unwrap_or(Value::Null),
+                    "cell_index": i64_or_zero(co, "cell_index"),
+                    "tags": Value::Array(vec![]),
+                }))
+            })
+            .collect();
+        return (Value::Array(out), total);
+    }
+
+    let co_refs: Vec<&Map<String, Value>> = cos.iter().collect();
+    let (consumed_map, enr) = tokio::join!(consumed_fut, fetch_cell_enrichment(s, &co_refs, false));
 
     let out: Vec<Value> = cos
         .iter()
@@ -562,13 +1222,21 @@ pub(crate) async fn display_cells(
                 let cid = get_str(co, "consumed_by_id");
                 consumed_map.get(&cid).cloned().unwrap_or(Value::Null)
             };
-            let cell_type = co
-                .get("cell_type")
-                .and_then(|v| enum_name("cell_type", v).or_else(|| Some(v.clone())))
-                .unwrap_or(Value::String("normal".into()));
+            let cell_type = cell_type_str(co);
             let tsid = get_str(co, "type_script_id");
-            let ts_val = ts_map.get(&tsid).cloned().unwrap_or(Value::Null);
-            hash_value_to_s(serde_json::json!({
+            let lsid = get_str(co, "lock_script_id");
+            let cid = get_str(co, "id");
+            let ts_val = enr
+                .type_scripts
+                .get(&tsid)
+                .map(script_to_node)
+                .unwrap_or(Value::Null);
+            let tags = compute_cell_tags(
+                &s.cfg,
+                enr.lock_scripts.get(&lsid),
+                enr.deployed_ids.contains(&cid),
+            );
+            let mut v = serde_json::json!({
                 "id": i64_or_zero(co, "id"),
                 "capacity": decimal_capacity_str(co, "capacity"),
                 "occupied_capacity": i64_or_zero(co, "occupied_capacity"),
@@ -578,38 +1246,16 @@ pub(crate) async fn display_cells(
                 "cell_type": cell_type,
                 "generated_tx_hash": co.get("tx_hash").cloned().unwrap_or(Value::Null),
                 "cell_index": i64_or_zero(co, "cell_index"),
-                "tags": Value::Array(vec![]),
+                "tags": tags,
                 "type_script": ts_val,
-            }))
+            });
+            if let Value::Object(ref mut m) = v {
+                merge_display_cell_extras(m, co, &enr, &s.cfg, true);
+            }
+            hash_value_to_s(v)
         })
         .collect();
-    Value::Array(out)
-}
-
-async fn fetch_type_scripts_map(
-    s: &AppState,
-    ids: &[String],
-) -> std::collections::HashMap<String, Value> {
-    if ids.is_empty() {
-        return std::collections::HashMap::new();
-    }
-    all_bound(
-        s,
-        "SELECT id, args, code_hash, hash_type FROM type_scripts WHERE id = ANY($1)",
-        &[int_list(ids)],
-    )
-    .await
-    .into_iter()
-    .map(|r| {
-        let id = get_str(&r, "id");
-        let val = serde_json::json!({
-            "args": r.get("args").cloned().unwrap_or(Value::Null),
-            "code_hash": r.get("code_hash").cloned().unwrap_or(Value::Null),
-            "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
-        });
-        (id, val)
-    })
-    .collect()
+    (Value::Array(out), total)
 }
 
 // ---------- handlers ----------
@@ -716,6 +1362,16 @@ pub(crate) async fn display_cells_pub(
     inputs: bool,
 ) -> Value {
     display_cells(s, tx, inputs).await
+}
+pub(crate) async fn display_cells_pub_paged(
+    s: &AppState,
+    tx: &Map<String, Value>,
+    inputs: bool,
+    page: i64,
+    per: i64,
+) -> (Value, i64) {
+    let offset = (page - 1).max(0) * per;
+    display_cells_paged(s, tx, inputs, Some((per, offset))).await
 }
 async fn tx_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     const COLS: &str = "t.id, t.tx_hash, t.block_number, t.block_timestamp, t.live_cell_changes, t.capacity_involved, t.updated_at, t.created_at, t.tags";
@@ -1248,7 +1904,10 @@ async fn address_show(State(s): State<AppState>, Path(id): Path<String>) -> Resp
                 "max-age=10, public, must-revalidate, stale-while-revalidate=10",
             )
         }
-        Err(r) => r,
+        Err(r) => with_cache_control(
+            r,
+            "max-age=10, public, must-revalidate, stale-while-revalidate=10",
+        ),
     }
 }
 async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response {
@@ -1423,9 +2082,10 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
         }
     } else if let Some(bs) = bound_status {
         let bs_int: i64 = match bs.as_str() {
-            "unbound" => 0,
-            "bound" => 1,
+            "bound" => 0,
+            "unbound" => 1,
             "binding" => 2,
+            "normal" => 3,
             _ => -1,
         };
         let rows = all_bound(
@@ -1457,9 +2117,38 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
         (rows, total)
     };
 
+    let row_refs: Vec<&Map<String, Value>> = rows.iter().collect();
+    let block_ids: Vec<String> = rows
+        .iter()
+        .map(|r| get_str(r, "block_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    let (enr, block_numbers) = tokio::join!(
+        fetch_cell_enrichment(&s, &row_refs, true),
+        async {
+            if block_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    &s,
+                    "SELECT id, number FROM blocks WHERE id = ANY($1)",
+                    &[int_list(&block_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "id"), get_str(&r, "number")))
+                .collect()
+            }
+        }
+    );
     let items = rows
         .iter()
-        .map(|r| (row_id(r), generic_v1_attrs(r)))
+        .map(|r| {
+            (
+                row_id(r),
+                cell_output_serializer_attrs(r, &enr, &block_numbers, &s.cfg),
+            )
+        })
         .collect();
     let resp = json(v1_list(items, "cell_output", meta_v1(page, per, total)));
     if live {

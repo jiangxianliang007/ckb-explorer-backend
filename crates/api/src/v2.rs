@@ -541,17 +541,7 @@ async fn display_io(s: AppState, id: String, q: Q, inputs: bool) -> Response {
     let Some(tx) = find_tx_row(&s, &id).await else {
         return notfound();
     };
-    let cells = crate::v1::display_cells_pub(&s, &tx, inputs).await;
-    let total = cells.as_array().map(|a| a.len() as i64).unwrap_or(0);
-    let start = ((page - 1) * per).max(0) as usize;
-    let slice: Vec<Value> = cells
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .skip(start)
-        .take(per as usize)
-        .collect();
+    let (slice, total) = crate::v1::display_cells_pub_paged(&s, &tx, inputs, page, per).await;
     let page_size_val = match q.get("page_size") {
         Some(raw) if !raw.is_empty() => Value::String(raw.clone()),
         _ => Value::Number(10.into()),
@@ -917,16 +907,28 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
         parts.push("page=__pagy_page__".to_string());
         format!("/api/v2/nft/items?{}", parts.join("&"))
     };
+    let empty_page_url = {
+        let mut parts: Vec<String> = q
+            .iter()
+            .filter(|(k, _)| k.as_str() != "page")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        parts.sort();
+        parts.push("page=".to_string());
+        format!("/api/v2/nft/items?{}", parts.join("&"))
+    };
     let prev_url = prev
         .as_i64()
         .map(&page_url_for)
-        .map(Value::String)
-        .unwrap_or(Value::Null);
+        .unwrap_or_else(|| empty_page_url.clone());
     let next_url = next
         .as_i64()
         .map(&page_url_for)
-        .map(Value::String)
-        .unwrap_or(Value::Null);
+        .unwrap_or(empty_page_url);
+    let vars_page = match q.get("page") {
+        Some(raw) => Value::String(raw.clone()),
+        None => Value::Number(page.into()),
+    };
     let series: Vec<Value> = (1..=pages.min(9))
         .map(|p| {
             if p == page {
@@ -949,7 +951,7 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
             "page": page,
             "items": per,
             "vars": {
-                "page": page,
+                "page": vars_page,
                 "items": per,
                 "outset": 0,
                 "size": [1, 4, 4, 1],
@@ -961,6 +963,26 @@ async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
                 "cycle": false,
                 "count": total,
                 "overflow": "empty_page",
+                "metadata": [
+                    "scaffold_url",
+                    "first_url",
+                    "prev_url",
+                    "page_url",
+                    "next_url",
+                    "last_url",
+                    "count",
+                    "page",
+                    "items",
+                    "vars",
+                    "pages",
+                    "last",
+                    "in",
+                    "from",
+                    "to",
+                    "prev",
+                    "next",
+                    "series",
+                ],
             },
             "pages": pages,
             "last": pages,

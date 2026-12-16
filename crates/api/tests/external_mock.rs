@@ -233,5 +233,5 @@ async fn portfolio_sessions_real_signature_verifier() {
         .await
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(v["errors"][0]["code"], 2004);
+    assert_eq!(v[0]["code"], 2004);
 }

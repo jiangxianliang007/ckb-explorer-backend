@@ -25,7 +25,7 @@ impl ApiError {
             detail: detail.into(),
             code,
             status,
-            href: "https://nervosnetwork.github.io/ckb-explorer/public/api_doc.html".into(),
+            href: String::new(),
         }
     }
     pub fn v2new(title: &str, detail: &str, code: i64, status: u16) -> Self {
@@ -71,6 +71,7 @@ impl ApiError {
 }
 
 pub fn error_body(err: &ApiError) -> serde_json::Value {
-    // FastJsonapi ErrorSerializer shape: {"errors":[{title,detail,code,status,href?}]}
-    serde_json::json!({ "errors": [err] })
+    // Rails RequestErrorSerializer (FastJsonapi::ErrorSerializer without with_root_key)
+    // emits a bare JSON array: [{"title":...,"detail":...,"code":...,"status":...}]
+    serde_json::json!([err])
 }

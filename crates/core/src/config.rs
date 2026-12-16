@@ -28,6 +28,9 @@ pub struct Config {
     pub fiber_funding_code_hash: Option<String>,
     pub btc_time_code_hash: Vec<String>,
     pub rgbpp_code_hash: Vec<String>,
+    pub cota_registry_code_hash: String,
+    pub cota_regular_code_hash: String,
+    pub token_class_script_code_hash: String,
 }
 
 fn unquote(v: &str) -> String {
@@ -64,6 +67,24 @@ pub fn parse_settings(text: &str, cfg: &mut Config) {
                             cfg.fiber_funding_code_hash = Some(u);
                         }
                     }
+                    "mainnet_cota_registry_code_hash" if !v.is_empty() && cfg.net_mode == "mainnet" => {
+                        cfg.cota_registry_code_hash = unquote(v);
+                    }
+                    "testnet_cota_registry_code_hash" if !v.is_empty() && cfg.net_mode != "mainnet" => {
+                        cfg.cota_registry_code_hash = unquote(v);
+                    }
+                    "mainnet_cota_regular_code_hash" if !v.is_empty() && cfg.net_mode == "mainnet" => {
+                        cfg.cota_regular_code_hash = unquote(v);
+                    }
+                    "testnet_cota_regular_code_hash" if !v.is_empty() && cfg.net_mode != "mainnet" => {
+                        cfg.cota_regular_code_hash = unquote(v);
+                    }
+                    "mainnet_token_class_script_code_hash" if !v.is_empty() && cfg.net_mode == "mainnet" => {
+                        cfg.token_class_script_code_hash = unquote(v);
+                    }
+                    "testnet_token_class_script_code_hash" if !v.is_empty() && cfg.net_mode != "mainnet" => {
+                        cfg.token_class_script_code_hash = unquote(v);
+                    }
                     "homepage_block_records_count" if !v.is_empty() => {
                         if let Ok(n) = unquote(v).parse::<i64>() {
                             if n > 0 {
@@ -94,8 +115,10 @@ pub fn parse_settings(text: &str, cfg: &mut Config) {
                 {
                     let val = unquote(v.trim_start_matches('[').trim_end_matches(']'));
                     if k == "rgbpp_code_hash" {
-                        cfg.rgbpp_code_hash.push(val);
-                    } else {
+                        if !cfg.rgbpp_code_hash.contains(&val) {
+                            cfg.rgbpp_code_hash.push(val);
+                        }
+                    } else if !cfg.btc_time_code_hash.contains(&val) {
                         cfg.btc_time_code_hash.push(val);
                     }
                 }
@@ -111,8 +134,10 @@ pub fn parse_settings(text: &str, cfg: &mut Config) {
         } else if !list_key.is_empty() && t.starts_with('-') {
             let val = unquote(t.trim_start_matches('-').trim());
             if list_key == "rgbpp_code_hash" {
-                cfg.rgbpp_code_hash.push(val);
-            } else {
+                if !cfg.rgbpp_code_hash.contains(&val) {
+                    cfg.rgbpp_code_hash.push(val);
+                }
+            } else if !cfg.btc_time_code_hash.contains(&val) {
                 cfg.btc_time_code_hash.push(val);
             }
         }
@@ -141,6 +166,7 @@ fn load_settings_files(cfg: &mut Config) {
 impl Default for Config {
     fn default() -> Self {
         let net_mode = env::var("CKB_NET_MODE").unwrap_or_else(|_| "mainnet".into());
+        let is_mainnet = net_mode == "mainnet";
         let mut cfg = Self {
             net_mode,
             loaded_settings_files: Vec::new(),
@@ -179,11 +205,48 @@ impl Default for Config {
             homepage_transactions_records_count: 15,
             query_default_limit: 500,
             special_addresses: HashMap::new(),
-            multisig_code_hash: None,
-            secp_multisig_cell_type_hash: None,
-            fiber_funding_code_hash: None,
-            btc_time_code_hash: Vec::new(),
-            rgbpp_code_hash: Vec::new(),
+            multisig_code_hash: Some(
+                "0x36c971b8d41fbd94aabca77dc75e826729ac98447b46f91e00796155dddb0d29".into(),
+            ),
+            secp_multisig_cell_type_hash: Some(
+                "0x5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8".into(),
+            ),
+            fiber_funding_code_hash: if is_mainnet {
+                None
+            } else {
+                Some("0x6c67887fe201ee0c7853f1682c0b77c0e6214044c156c7558269390a8afa6d7c".into())
+            },
+            btc_time_code_hash: if is_mainnet {
+                vec!["0x70d64497a075bd651e98ac030455ea200637ee325a12ad08aff03f1a117e5a62".into()]
+            } else {
+                vec![
+                    "0x00cdf8fab0f8ac638758ebf5ea5e4052b1d71e8a77b9f43139718621f6849326".into(),
+                    "0x80a09eca26d77cea1f5a69471c59481be7404febf40ee90f886c36a948385b55".into(),
+                ]
+            },
+            rgbpp_code_hash: if is_mainnet {
+                vec!["0xbc6c568a1a0d0a09f6844dc9d74ddb4343c32143ff25f727c59edf4fb72d6936".into()]
+            } else {
+                vec![
+                    "0x61ca7a4796a4eb19ca4f0d065cb9b10ddcf002f10f7cbb810c706cb6bb5c3248".into(),
+                    "0xd07598deec7ce7b5665310386b4abd06a6d48843e953c5cc2112ad0d5a220364".into(),
+                ]
+            },
+            cota_registry_code_hash: if is_mainnet {
+                "0x90ca618be6c15f5857d3cbd09f9f24ca6770af047ba9ee70989ec3b229419ac7".into()
+            } else {
+                "0x9302db6cc1344b81a5efee06962abcb40427ecfcbe69d471b01b2658ed948075".into()
+            },
+            cota_regular_code_hash: if is_mainnet {
+                "0x1122a4fb54697cf2e6e3a96c9d80fd398a936559b90954c6e88eb7ba0cf652df".into()
+            } else {
+                "0x89cd8003a0eaf8e65e0c31525b7d1d5c1becefd2ea75bb4cff87810ae37764d8".into()
+            },
+            token_class_script_code_hash: if is_mainnet {
+                "0xd51e6eaf48124c601f41abe173f1da550b4cbca9c6a166781906a287abbb3d9a".into()
+            } else {
+                "0x095b8c0b4e51a45f953acd1fcd1e39489f2675b4bc94e7af27bb38958790e3fc".into()
+            },
         };
         load_settings_files(&mut cfg);
         // Legacy Rails allows overriding homepage block count via env.
@@ -228,6 +291,9 @@ mod tests {
             fiber_funding_code_hash: None,
             btc_time_code_hash: Vec::new(),
             rgbpp_code_hash: Vec::new(),
+            cota_registry_code_hash: String::new(),
+            cota_regular_code_hash: String::new(),
+            token_class_script_code_hash: String::new(),
         }
     }
     #[test]

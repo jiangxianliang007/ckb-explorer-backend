@@ -304,7 +304,6 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "k256",
- "md-5",
  "serde",
  "serde_json",
  "sha2 0.10.9",

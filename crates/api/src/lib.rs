@@ -13,7 +13,7 @@ use axum::{
     routing::get,
     Router,
 };
-use md5::{Digest as _, Md5};
+use sha2::{Digest as _, Sha256};
 use state::AppState;
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
@@ -71,8 +71,8 @@ fn weak_etag_matches(if_none_match: &str, etag: &str) -> bool {
     })
 }
 
-/// Rack::ETag + Rack::ConditionalGet equivalent:
-/// - Computes `W/"<md5(body)>"` on GET/HEAD 200 responses that do not already carry an ETag
+/// Rack::ETag (Rack 2.2.20) + Rack::ConditionalGet equivalent:
+/// - Computes `W/"<sha256(body)[0..32]>"` on GET/HEAD 200 responses that do not already carry an ETag
 ///   (matching Rails' `Rack::ETag` byte-for-byte).
 /// - Returns `304 Not Modified` (empty body) when `If-None-Match` matches the response ETag.
 async fn etag_and_conditional_get(req: Request<Body>, next: Next) -> Response {
@@ -103,8 +103,8 @@ async fn etag_and_conditional_get(req: Request<Body>, next: Next) -> Response {
     {
         existing.to_string()
     } else if !bytes.is_empty() {
-        let digest = Md5::digest(&bytes);
-        let tag = format!("W/\"{}\"", hex::encode(digest));
+        let digest = hex::encode(Sha256::digest(&bytes));
+        let tag = format!("W/\"{}\"", &digest[..32]);
         if let Ok(hv) = HeaderValue::from_str(&tag) {
             parts.headers.insert(header::ETAG, hv);
         }
