@@ -153,7 +153,7 @@ async fn pg_address_udt_cells() {
     let v = j(r).await;
     let a = &v["data"][0]["attributes"];
     assert_eq!(a["block_number"], "1");
-    assert_eq!(a["capacity"], "7000000000.0");
+    assert_eq!(a["capacity"], "7000000000");
     assert!(a["cell_index"].is_number());
     assert_eq!(a["data"], "0xdeadbeef");
     assert!(a["lock_script"]["code_hash"].is_string());

@@ -279,15 +279,9 @@ pub fn tx_preview_attrs(
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&created_raw, "%Y-%m-%d %H:%M:%S%.f")
         {
             let utc = dt.and_utc();
-            // Match CRuby `(object.created_at.to_f * 1000).to_i.to_s`:
-            // CRuby Time#to_f converts total integer nanoseconds to f64 then divides by 1e9.
-            let total_ns = (utc.timestamp() as i128) * 1_000_000_000
-                + (utc.timestamp_subsec_nanos() as i128);
-            let ruby_to_f = (total_ns as f64) / 1_000_000_000.0;
-            let ruby_ms = (ruby_to_f * 1000.0) as i64;
             (
                 utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-                ruby_ms.to_string(),
+                utc.timestamp_millis().to_string(),
             )
         } else {
             (created_raw, "0".to_string())
@@ -611,12 +605,12 @@ mod tests {
     }
 
     #[test]
-    fn create_timestamp_matches_cruby_time_to_f_truncation() {
+    fn create_timestamp_uses_exact_utc_millis() {
         for (iso, expected) in [
-            ("2024-04-10 13:43:02.378", "1712756582377"),
-            ("2024-04-29 14:31:51.117", "1714401111116"),
-            ("2024-08-23 23:03:20.413", "1724454200412"),
-            ("2023-12-31 07:29:18.081", "1704007758080"),
+            ("2024-04-10 13:43:02.378", "1712756582378"),
+            ("2024-04-29 14:31:51.117", "1714401111117"),
+            ("2024-08-23 23:03:20.413", "1724454200413"),
+            ("2023-12-31 07:29:18.081", "1704007758081"),
         ] {
             let mut m = serde_json::Map::new();
             m.insert("created_at".into(), json!(iso));

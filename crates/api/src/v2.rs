@@ -113,17 +113,31 @@ async fn das_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         // Only 0x05-prefixed lock args can have a DAS reverse record (DasIndexerService#reverse_record);
         // short-circuiting non-0x05 addresses avoids polluting Redis with negative cache keys.
         if !ckb_explorer_core::external::is_das_eligible_address(a) {
-            out.insert(a.clone(), Value::String(String::new()));
+            out.insert(a.clone(), Value::Null);
             continue;
         }
         if let Some(v) = s.cache.get(a).await {
-            out.insert(a.clone(), Value::String(v));
+            out.insert(
+                a.clone(),
+                if v.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(v)
+                },
+            );
             continue;
         }
         let name = s.das.query_account(a).await.unwrap_or(Value::Null);
         let name_str = name.as_str().unwrap_or("").to_string();
         s.cache.set(a, &name_str, 3600).await;
-        out.insert(a.clone(), Value::String(name_str));
+        out.insert(
+            a.clone(),
+            if name_str.is_empty() {
+                Value::Null
+            } else {
+                Value::String(name_str)
+            },
+        );
     }
     json(Value::Object(out))
 }
@@ -921,7 +935,7 @@ async fn combine_transfers(
             &mut per_addr,
             k,
             serde_json::json!({
-                "capacity": format_rails_float_str(diff),
+                "capacity": format_capacity_str(diff),
                 "cell_type": "normal",
             }),
         );
@@ -972,7 +986,7 @@ async fn combine_transfers(
             &mut per_addr,
             k.0.clone(),
             serde_json::json!({
-                "capacity": format_rails_float_str(co - ci),
+                "capacity": format_capacity_str(co - ci),
                 "cell_type": k.2,
                 "udt_info": {
                     "symbol": u.map(|x| get_str(x, "symbol")).unwrap_or_default(),
@@ -1032,7 +1046,7 @@ async fn combine_transfers(
                 &mut per_addr,
                 k,
                 serde_json::json!({
-                    "capacity": format_rails_float_str(diff),
+                    "capacity": format_capacity_str(diff),
                     "cell_type": "cota_regular",
                     "cota_info": info,
                 }),
@@ -1188,7 +1202,7 @@ async fn combine_transfers(
             let mut obj = Map::new();
             obj.insert(
                 "capacity".into(),
-                Value::String(format_rails_float_str(co - ci)),
+                Value::String(format_capacity_str(co - ci)),
             );
             obj.insert("cell_type".into(), Value::String(k.1.clone()));
             obj.insert("count".into(), Value::Number((cnt_o + cnt_i).into()));
@@ -1240,7 +1254,7 @@ async fn combine_transfers(
             &mut per_addr,
             k.0.clone(),
             serde_json::json!({
-                "capacity": format_rails_float_str(diff),
+                "capacity": format_capacity_str(diff),
                 "cell_type": k.1,
             }),
         );
@@ -1588,9 +1602,11 @@ fn decimal_to_f64(m: &Map<String, Value>, k: &str) -> f64 {
     get_str(m, k).parse::<f64>().unwrap_or(0.0)
 }
 
-fn format_rails_float_str(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{:.1}", v)
+fn format_capacity_str(v: f64) -> String {
+    if v == 0.0 {
+        "0".to_string()
+    } else if v.fract() == 0.0 && v.abs() < 1e18 {
+        format!("{:.0}", v)
     } else {
         format!("{v}")
     }
@@ -3724,11 +3740,7 @@ async fn script_general(State(s): State<AppState>, Query(q): Query<Q>) -> Respon
                 .as_ref()
                 .map(|d| get_str(d, "capacity"))
                 .unwrap_or_else(|| "0".into());
-            if raw.contains('.') {
-                raw
-            } else {
-                format!("{raw}.0")
-            }
+            trim_decimal_str(&raw)
         };
         let is_dead = deployed
             .as_ref()
@@ -3741,8 +3753,8 @@ async fn script_general(State(s): State<AppState>, Query(q): Query<Q>) -> Respon
             &[int(ccid)],
         )
         .await
-        .map(|c| format!("{}-{}", get_str(&c, "tx_hash"), get_i64(&c, "cell_index")))
-        .unwrap_or_else(|| "-".into());
+        .map(|c| Value::String(format!("{}-{}", get_str(&c, "tx_hash"), get_i64(&c, "cell_index"))))
+        .unwrap_or(Value::Null);
         let dep_type = r
             .get("dep_type")
             .and_then(|v| enum_name("dep_type", v).or_else(|| Some(v.clone())))

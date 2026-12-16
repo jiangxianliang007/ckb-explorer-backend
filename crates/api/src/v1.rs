@@ -411,17 +411,11 @@ async fn txs_json(
 }
 
 fn decimal_capacity_str(m: &Map<String, Value>, k: &str) -> Value {
-    // Rails serializes PG numeric(64,2) `capacity` via BigDecimal#to_s -> e.g. "14400000000.0"
     let raw = get_str(m, k);
     if raw.is_empty() {
-        return Value::String("0.0".into());
+        return Value::String("0".into());
     }
-    let trimmed = trim_decimal_str(&raw);
-    if trimmed.contains('.') {
-        Value::String(trimmed)
-    } else {
-        Value::String(format!("{trimmed}.0"))
-    }
+    Value::String(trim_decimal_str(&raw))
 }
 
 fn i64_or_zero(m: &Map<String, Value>, k: &str) -> i64 {
@@ -965,12 +959,8 @@ fn build_omiga_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment)
         let dec_val = info
             .and_then(|i| i.get("decimal"))
             .and_then(|v| match v {
-                Value::String(s) if !s.is_empty() => Some(if s.contains('.') {
-                    Value::String(s.clone())
-                } else {
-                    Value::String(format!("{s}.0"))
-                }),
-                Value::Number(n) => Some(Value::String(format!("{n}.0"))),
+                Value::String(s) if !s.is_empty() => Some(Value::String(trim_decimal_str(s))),
+                Value::Number(n) => Some(Value::String(n.to_string())),
                 _ => None,
             })
             .unwrap_or(Value::Null);
@@ -3631,26 +3621,14 @@ async fn nets_show(State(s): State<AppState>, Path(id): Path<String>) -> Respons
         serde_json::json!({ id: v }),
     ))
 }
-/// Ruby `BigDecimal#to_s("F")` formatting for integer/decimal differences (`0` -> `"0.0"`, `123` -> `"123.0"`).
-fn ruby_bigdecimal_diff_str(a: &str, b: &str) -> String {
+fn decimal_diff_str(a: &str, b: &str) -> String {
     let da = a
         .parse::<bigdecimal::BigDecimal>()
         .unwrap_or_else(|_| bigdecimal::BigDecimal::from(0));
     let db = b
         .parse::<bigdecimal::BigDecimal>()
         .unwrap_or_else(|_| bigdecimal::BigDecimal::from(0));
-    let diff = da - db;
-    let s = diff.to_plain_string();
-    if let Some((whole, frac)) = s.split_once('.') {
-        let trimmed = frac.trim_end_matches('0');
-        if trimmed.is_empty() {
-            format!("{whole}.0")
-        } else {
-            format!("{whole}.{trimmed}")
-        }
-    } else {
-        format!("{s}.0")
-    }
+    trim_decimal_str(&(da - db).to_plain_string())
 }
 
 /// Exact port of Rails `DaoContract#estimated_apc(deposit_epoch, 2190)`.
@@ -3764,13 +3742,13 @@ async fn contract_show(State(s): State<AppState>, Path(id): Path<String>) -> Res
     let unclaimed_comp = get_str(&dc, "unclaimed_compensation");
     let claimed_comp = get_str(&dc, "claimed_compensation");
 
-    let deposit_changes = ruby_bigdecimal_diff_str(&total_deposit, &get_str(&ds, "total_dao_deposit"));
+    let deposit_changes = decimal_diff_str(&total_deposit, &get_str(&ds, "total_dao_deposit"));
     let depositor_changes =
-        ruby_bigdecimal_diff_str(&depositors_count, &get_str(&ds, "dao_depositors_count"));
+        decimal_diff_str(&depositors_count, &get_str(&ds, "dao_depositors_count"));
     let unclaimed_changes =
-        ruby_bigdecimal_diff_str(&unclaimed_comp, &get_str(&ds, "unclaimed_compensation"));
+        decimal_diff_str(&unclaimed_comp, &get_str(&ds, "unclaimed_compensation"));
     let claimed_changes =
-        ruby_bigdecimal_diff_str(&claimed_comp, &get_str(&ds, "claimed_compensation"));
+        decimal_diff_str(&claimed_comp, &get_str(&ds, "claimed_compensation"));
 
     let ep_num = get_i64(&tip, "epoch");
     let ep_idx = get_i64(&tip, "block_index_in_epoch");
@@ -4071,15 +4049,15 @@ async fn daily_stat(
             );
             for &ind in &indicators {
                 let val = match ind {
-                    "avg_hash_rate" => Value::String(ruby_truncate_bigdecimal_str(
+                    "avg_hash_rate" => Value::String(truncate_decimal_str(
                         &get_str(row, "avg_hash_rate"),
                         6,
                     )),
-                    "avg_difficulty" => Value::String(ruby_truncate_bigdecimal_str(
+                    "avg_difficulty" => Value::String(truncate_decimal_str(
                         &get_str(row, "avg_difficulty"),
                         3,
                     )),
-                    "circulation_ratio" => Value::String(ruby_truncate_bigdecimal_str(
+                    "circulation_ratio" => Value::String(truncate_decimal_str(
                         &get_str(row, "circulation_ratio"),
                         4,
                     )),
@@ -4088,7 +4066,7 @@ async fn daily_stat(
                         let burn_quota: i128 = 840_000_000_000_000_000;
                         Value::String((t + burn_quota).to_string())
                     }
-                    "liquidity" => Value::String(ruby_bigdecimal_diff_str(
+                    "liquidity" => Value::String(decimal_diff_str(
                         &get_str(row, "circulating_supply"),
                         &get_str(row, "total_dao_deposit"),
                     )),
@@ -4130,24 +4108,14 @@ const EPOCH_STAT_INDICATORS: &[&str] = &[
     "updated_at",
 ];
 
-fn ruby_truncate_bigdecimal_str(raw: &str, scale: i64) -> String {
+fn truncate_decimal_str(raw: &str, scale: i64) -> String {
     use bigdecimal::BigDecimal;
     use std::str::FromStr;
     let Ok(bd) = BigDecimal::from_str(raw) else {
         return raw.to_string();
     };
     let truncated = bd.with_scale_round(scale, bigdecimal::RoundingMode::Down);
-    let s = truncated.to_plain_string();
-    if let Some((whole, frac)) = s.split_once('.') {
-        let trimmed = frac.trim_end_matches('0');
-        if trimmed.is_empty() {
-            format!("{whole}.0")
-        } else {
-            format!("{whole}.{trimmed}")
-        }
-    } else {
-        format!("{s}.0")
-    }
+    trim_decimal_str(&truncated.to_plain_string())
 }
 
 async fn epoch_stat(
@@ -4190,7 +4158,7 @@ async fn epoch_stat(
                     "uncle_rate" => {
                         a.insert(
                             "uncle_rate".into(),
-                            Value::String(ruby_truncate_bigdecimal_str(
+                            Value::String(truncate_decimal_str(
                                 &get_str(&row, "uncle_rate"),
                                 5,
                             )),
@@ -4668,7 +4636,7 @@ fn shannons_to_ckb_str(shannons: i128) -> String {
     let frac = abs % 100_000_000;
     let sign = if neg { "-" } else { "" };
     if frac == 0 {
-        format!("{sign}{whole}.0")
+        format!("{sign}{whole}")
     } else {
         let frac_s = format!("{frac:08}");
         let trimmed = frac_s.trim_end_matches('0');
@@ -4930,7 +4898,7 @@ async fn enrich_udt_attrs(s: &AppState, r: &Map<String, Value>) -> Value {
                 .unwrap_or(Value::Null);
             let fmt_bd = |col: &str| {
                 info.as_ref()
-                    .map(|i| ruby_bigdecimal_diff_str(&get_str(i, col), "0"))
+                    .map(|i| decimal_diff_str(&get_str(i, col), "0"))
                     .unwrap_or_default()
             };
             mm.insert("mint_status".into(), ms);
@@ -5743,20 +5711,20 @@ pub fn v1_skip_router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dao_estimated_apc, ruby_bigdecimal_diff_str, shannons_to_ckb_str};
+    use super::{dao_estimated_apc, decimal_diff_str, shannons_to_ckb_str};
 
     #[test]
     fn computes_dao_apc_and_market_data_formatting() {
         assert_eq!(dao_estimated_apc(15483, 500, 1800), "1.9764");
-        assert_eq!(ruby_bigdecimal_diff_str("100", "100"), "0.0");
+        assert_eq!(decimal_diff_str("100", "100"), "0");
         assert_eq!(
-            ruby_bigdecimal_diff_str("851576478136279359", "851966473136440455"),
-            "-389995000161096.0"
+            decimal_diff_str("851576478136279359", "851966473136440455"),
+            "-389995000161096"
         );
         assert_eq!(
             shannons_to_ckb_str(5_009_473_486_934_246_764),
             "50094734869.34246764"
         );
-        assert_eq!(shannons_to_ckb_str(100_000_000), "1.0");
+        assert_eq!(shannons_to_ckb_str(100_000_000), "1");
     }
 }
