@@ -248,17 +248,25 @@ pub(crate) async fn find_address(s: &AppState, key: &str) -> Result<Map<String, 
 }
 async fn address_txs(
     s: &AppState,
-    addr_id: &str,
+    addr: &Map<String, Value>,
     page: i64,
     per: i64,
 ) -> (Vec<Map<String, Value>>, i64) {
-    let aid: i64 = addr_id.parse().unwrap_or(-1);
-    let total = count_bound(
-        s,
-        "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
-        &[int(aid)],
-    )
-    .await;
+    let aid: i64 = get_str(addr, "id").parse().unwrap_or(-1);
+    let updated_ts = epoch_secs(addr, "updated_at");
+    let cache_key = format!("address_tx_count:{aid}:{updated_ts}");
+    let total = if let Some(cached) = s.cache_get(&cache_key).await {
+        cached.parse::<i64>().unwrap_or(0)
+    } else {
+        let c = count_bound(
+            s,
+            "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
+            &[int(aid)],
+        )
+        .await;
+        s.cache_put(&cache_key, &c.to_string(), 15).await;
+        c
+    };
     let rows = all_bound(
         s,
         &format!(
@@ -767,9 +775,8 @@ async fn tx_query(
     if let Some(key) = addr_key {
         match find_address(&s, &key).await {
             Ok(a) => {
-                let aid = get_str(&a, "id");
-                let (rows, total) = address_txs(&s, &aid, page, per).await;
-                return txs_json(&s, rows, page, per, total).await;
+                let (rows, total) = address_txs(&s, &a, page, per).await;
+                return txs_preview_json(&s, rows, page, per, total, true).await;
             }
             Err(_) => return txs_json(&s, vec![], page, per, 0).await,
         }
@@ -1214,7 +1221,7 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
             )
         }
         _ => {
-            let (rows, total) = address_txs(&s, &aid.to_string(), page, per).await;
+            let (rows, total) = address_txs(&s, &a, page, per).await;
             with_cache_control(
                 txs_preview_json(&s, rows, page, per, total, true).await,
                 "max-age=10, public, must-revalidate, stale-while-revalidate=5",
