@@ -496,6 +496,15 @@ pub fn script_args_from_address(address: &str) -> Option<Vec<u8>> {
     payload_script_for_hrp(hrp, &payload).map(|(_, _, args)| args)
 }
 
+/// Returns true iff `address` can have a DAS reverse record (`args[0] == 0x05`, len >= 20),
+/// matching `DasIndexerService#reverse_record` (`algo_id == "0x05"`).
+pub fn is_das_eligible_address(address: &str) -> bool {
+    matches!(
+        script_args_from_address(address),
+        Some(args) if args.first() == Some(&0x05) && args.len() >= 20
+    )
+}
+
 /// Legacy `address_to_lock_hash`: 0x lock hashes pass through; bech32/bech32m CKB addresses
 /// (CKB2019 short/full and CKB2021 full) are decoded to their lock script and mol-hashed.
 pub fn address_to_lock_hash(address: &str) -> String {

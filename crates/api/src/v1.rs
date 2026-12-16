@@ -417,6 +417,10 @@ struct CellEnrichment {
     omiga_infos: std::collections::HashMap<(String, String, String), Map<String, Value>>,
     /// For `m_nft_token`: maps class_args (`type_script.args[0..50]`) -> (class_name, total, class_script_hash).
     m_nft_classes: std::collections::HashMap<String, (String, u32, String)>,
+    /// For `nrc_721_token`: maps `type_hash` -> pre-built `nrc_721_nft_info` JSON.
+    nrc_721_tokens: std::collections::HashMap<String, Value>,
+    /// For `nrc_721_factory`: maps `(code_hash, hash_type, args)` -> factory `symbol`.
+    nrc_721_factories: std::collections::HashMap<(String, String, String), Value>,
 }
 
 fn script_to_node(r: &Map<String, Value>) -> Value {
@@ -487,6 +491,8 @@ async fn fetch_cell_enrichment(
     let mut data_cell_ids = Vec::new();
     let mut want_omiga_info = false;
     let mut want_m_nft_token_ts_ids = Vec::new();
+    let mut want_nrc_721_token_ths = Vec::new();
+    let mut want_nrc_721_factory = false;
 
     for co in cells {
         let cid = get_str(co, "id");
@@ -533,6 +539,15 @@ async fn fetch_cell_enrichment(
             }
             "m_nft_token" if !tsid.is_empty() => {
                 want_m_nft_token_ts_ids.push(tsid);
+            }
+            "nrc_721_token" => {
+                let th = get_str(co, "type_hash");
+                if !th.is_empty() {
+                    want_nrc_721_token_ths.push(th);
+                }
+            }
+            "nrc_721_factory" => {
+                want_nrc_721_factory = true;
             }
             _ => {}
         }
@@ -748,6 +763,52 @@ async fn fetch_cell_enrichment(
         }
     }
 
+    let mut nrc_721_tokens = std::collections::HashMap::new();
+    if !want_nrc_721_token_ths.is_empty() {
+        let rows = all_bound(
+            s,
+            "SELECT u.type_hash, nfc.symbol AS factory_symbol, ua.nft_token_id, ua.decimal AS ua_decimal, fts.script_hash AS coll_type_hash \
+             FROM udts u \
+             LEFT JOIN nrc_factory_cells nfc ON nfc.id = u.nrc_factory_cell_id \
+             LEFT JOIN LATERAL (SELECT nft_token_id, decimal FROM udt_accounts WHERE udt_id = u.id LIMIT 1) ua ON true \
+             LEFT JOIN LATERAL (SELECT script_hash FROM type_scripts WHERE code_hash = nfc.code_hash AND hash_type = nfc.hash_type AND args = nfc.args LIMIT 1) fts ON nfc.id IS NOT NULL \
+             WHERE u.type_hash = ANY($1)",
+            &[text_list(&want_nrc_721_token_ths)],
+        )
+        .await;
+        for r in rows {
+            let th = get_str(&r, "type_hash");
+            let info = hash_value_to_s(serde_json::json!({
+                "symbol": r.get("factory_symbol").cloned().unwrap_or(Value::Null),
+                "amount": r.get("nft_token_id").cloned().unwrap_or(Value::Null),
+                "decimal": r.get("ua_decimal").cloned().unwrap_or(Value::Null),
+                "type_hash": th,
+                "published": true,
+                "collection": {
+                    "type_hash": r.get("coll_type_hash").cloned().unwrap_or(Value::Null),
+                },
+            }));
+            nrc_721_tokens.insert(th, info);
+        }
+    }
+
+    let mut nrc_721_factories = std::collections::HashMap::new();
+    if want_nrc_721_factory {
+        let rows = all(
+            s,
+            "SELECT code_hash, hash_type, args, symbol FROM nrc_factory_cells LIMIT 2000",
+        )
+        .await;
+        for r in rows {
+            let k = (
+                get_str(&r, "code_hash"),
+                get_str(&r, "hash_type"),
+                get_str(&r, "args"),
+            );
+            nrc_721_factories.insert(k, r.get("symbol").cloned().unwrap_or(Value::Null));
+        }
+    }
+
     CellEnrichment {
         lock_scripts,
         type_scripts,
@@ -759,6 +820,8 @@ async fn fetch_cell_enrichment(
         cell_data,
         omiga_infos,
         m_nft_classes,
+        nrc_721_tokens,
+        nrc_721_factories,
     }
 }
 
@@ -946,6 +1009,43 @@ fn build_m_nft_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment)
     }
 }
 
+fn build_nrc_721_info_val(co: &Map<String, Value>, ct: &str, enr: &CellEnrichment) -> Value {
+    let th = get_str(co, "type_hash");
+    if ct == "nrc_721_factory" {
+        let tsid = get_str(co, "type_script_id");
+        let sym = enr
+            .type_scripts
+            .get(&tsid)
+            .and_then(|ts| {
+                let k = (
+                    get_str(ts, "code_hash"),
+                    get_str(ts, "hash_type"),
+                    get_str(ts, "args"),
+                );
+                enr.nrc_721_factories.get(&k).cloned()
+            })
+            .unwrap_or(Value::Null);
+        hash_value_to_s(serde_json::json!({
+            "symbol": sym,
+            "amount": udt_amount_str(co),
+            "decimal": "",
+            "type_hash": th,
+            "published": true,
+        }))
+    } else if let Some(info) = enr.nrc_721_tokens.get(&th) {
+        info.clone()
+    } else {
+        hash_value_to_s(serde_json::json!({
+            "symbol": Value::Null,
+            "amount": Value::Null,
+            "decimal": Value::Null,
+            "type_hash": th,
+            "published": true,
+            "collection": { "type_hash": Value::Null },
+        }))
+    }
+}
+
 fn merge_display_cell_extras(
     obj: &mut Map<String, Value>,
     co: &Map<String, Value>,
@@ -998,6 +1098,11 @@ fn merge_display_cell_extras(
         "m_nft_issuer" | "m_nft_class" | "m_nft_token" => {
             let info = build_m_nft_info_val(co, &ct, enr);
             obj.insert("m_nft_info".into(), info.clone());
+            obj.insert("extra_info".into(), info);
+        }
+        "nrc_721_token" | "nrc_721_factory" => {
+            let info = build_nrc_721_info_val(co, &ct, enr);
+            obj.insert("nrc_721_token_info".into(), info.clone());
             obj.insert("extra_info".into(), info);
         }
         _ => {}
@@ -1069,6 +1174,9 @@ fn cell_output_serializer_attrs(
         }
         "m_nft_issuer" | "m_nft_class" | "m_nft_token" => {
             with_type(build_m_nft_info_val(co, &ct, enr), "m_nft")
+        }
+        "nrc_721_token" | "nrc_721_factory" => {
+            with_type(build_nrc_721_info_val(co, &ct, enr), "nrc_721")
         }
         "stablepp_pool" => serde_json::json!({ "type": "stablepp_pool", "capacity": cap_str }),
         _ => Value::Null,
@@ -2249,14 +2357,11 @@ async fn block_txs(
     let valid_block_hash =
         id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
     if !valid_block_hash {
-        return with_cache_control(
-            e(
-                1011,
-                "Block Hash Invalid",
-                "Block hash is invalid",
-                422,
-            ),
-            CC,
+        return e(
+            1011,
+            "Block Hash Invalid",
+            "Block hash is invalid",
+            422,
         );
     }
     let Some(b) = one_bound(
@@ -2266,14 +2371,11 @@ async fn block_txs(
     )
     .await
     else {
-        return with_cache_control(
-            e(
-                1012,
-                "Block Transactions Not Found",
-                "No transaction records found by given block hash",
-                404,
-            ),
-            CC,
+        return e(
+            1012,
+            "Block Transactions Not Found",
+            "No transaction records found by given block hash",
+            404,
         );
     };
     let bid = get_str(&b, "id").parse::<i64>().unwrap_or(-1);
@@ -2309,9 +2411,11 @@ async fn block_txs(
     let mut idx = 1usize;
     if let Some(txh) = tx_hash_q {
         if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
-            return with_cache_control(
-                e(1005, "URI parameters is invalid", "URI parameters should be a transaction hash", 422),
-                CC,
+            return e(
+                1005,
+                "URI parameters is invalid",
+                "URI parameters should be a transaction hash",
+                422,
             );
         }
         conds.push(format!("t.tx_hash = ANY(${idx})"));
@@ -2321,7 +2425,7 @@ async fn block_txs(
     if let Some(ah) = addr_hash_q {
         let a = match find_address(&s, ah).await {
             Ok(a) => a,
-            Err(r) => return with_cache_control(r, CC),
+            Err(r) => return r,
         };
         let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
         extra_join = " JOIN account_books ab ON ab.ckb_transaction_id = t.id".to_string();
@@ -3834,16 +3938,6 @@ const DAILY_STAT_INDICATORS: &[&str] = &[
     "updated_at",
 ];
 
-fn truncate_decimal_str(raw: &str, scale: i64) -> String {
-    use bigdecimal::BigDecimal;
-    use std::str::FromStr;
-    let Ok(bd) = BigDecimal::from_str(raw) else {
-        return raw.to_string();
-    };
-    let truncated = bd.with_scale_round(scale, bigdecimal::RoundingMode::Down);
-    trim_decimal_str(&truncated.to_plain_string())
-}
-
 async fn daily_stat(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -3900,15 +3994,15 @@ async fn daily_stat(
             );
             for &ind in &indicators {
                 let val = match ind {
-                    "avg_hash_rate" => Value::String(truncate_decimal_str(
+                    "avg_hash_rate" => Value::String(ruby_truncate_bigdecimal_str(
                         &get_str(row, "avg_hash_rate"),
                         6,
                     )),
-                    "avg_difficulty" => Value::String(truncate_decimal_str(
+                    "avg_difficulty" => Value::String(ruby_truncate_bigdecimal_str(
                         &get_str(row, "avg_difficulty"),
                         3,
                     )),
-                    "circulation_ratio" => Value::String(truncate_decimal_str(
+                    "circulation_ratio" => Value::String(ruby_truncate_bigdecimal_str(
                         &get_str(row, "circulation_ratio"),
                         4,
                     )),
@@ -3917,15 +4011,10 @@ async fn daily_stat(
                         let burn_quota: i128 = 840_000_000_000_000_000;
                         Value::String((t + burn_quota).to_string())
                     }
-                    "liquidity" => {
-                        use bigdecimal::BigDecimal;
-                        use std::str::FromStr;
-                        let cs = BigDecimal::from_str(&get_str(row, "circulating_supply"))
-                            .unwrap_or_default();
-                        let dao = BigDecimal::from_str(&get_str(row, "total_dao_deposit"))
-                            .unwrap_or_default();
-                        Value::String(trim_decimal_str(&(cs - dao).to_plain_string()))
-                    }
+                    "liquidity" => Value::String(ruby_bigdecimal_diff_str(
+                        &get_str(row, "circulating_supply"),
+                        &get_str(row, "total_dao_deposit"),
+                    )),
                     "total_tx_fee"
                     | "occupied_capacity"
                     | "daily_dao_deposit"

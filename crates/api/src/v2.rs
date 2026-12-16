@@ -107,30 +107,23 @@ async fn das_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         .unwrap_or_default();
     let mut out = Map::new();
     for a in &addrs {
-        if let Some(v) = s.cache.get(a).await {
-            out.insert(
-                a.clone(),
-                if v.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(v)
-                },
-            );
+        if !(a.starts_with("ckb1") || a.starts_with("ckt1")) {
             continue;
         }
-        if a.starts_with("ckb1") || a.starts_with("ckt1") {
-            let name = s.das.query_account(a).await.unwrap_or(Value::Null);
-            match name.as_str() {
-                Some(ns) if !ns.is_empty() => {
-                    s.cache.set(a, ns, 3600).await;
-                    out.insert(a.clone(), Value::String(ns.to_string()));
-                }
-                _ => {
-                    s.cache.set(a, "", 3600).await;
-                    out.insert(a.clone(), Value::Null);
-                }
-            }
+        // Only 0x05-prefixed lock args can have a DAS reverse record (DasIndexerService#reverse_record);
+        // short-circuiting non-0x05 addresses avoids polluting Redis with negative cache keys.
+        if !ckb_explorer_core::external::is_das_eligible_address(a) {
+            out.insert(a.clone(), Value::String(String::new()));
+            continue;
         }
+        if let Some(v) = s.cache.get(a).await {
+            out.insert(a.clone(), Value::String(v));
+            continue;
+        }
+        let name = s.das.query_account(a).await.unwrap_or(Value::Null);
+        let name_str = name.as_str().unwrap_or("").to_string();
+        s.cache.set(a, &name_str, 3600).await;
+        out.insert(a.clone(), Value::String(name_str));
     }
     json(Value::Object(out))
 }
@@ -146,7 +139,8 @@ async fn btc_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
         .unwrap_or_default();
     let mut out = Map::new();
     let mut any_ok = false;
-    for (idx, t) in txids.iter().enumerate() {
+    let mut rpc_seq: i64 = 0;
+    for t in &txids {
         let ckey = format!("btc_raw_tx_rpc:{t}");
         if let Some(v) = s.cache.get(&ckey).await {
             if let Ok(parsed) = serde_json::from_str::<Value>(&v) {
@@ -155,6 +149,7 @@ async fn btc_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
                 continue;
             }
         }
+        rpc_seq += 1;
         match s
             .btc
             .call("getrawtransaction", serde_json::json!([t, 2]))
@@ -165,7 +160,7 @@ async fn btc_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
                 let envelope = serde_json::json!({
                     "result": v,
                     "error": Value::Null,
-                    "id": (idx + 1) as i64,
+                    "id": rpc_seq,
                 });
                 s.cache.set(&ckey, &envelope.to_string(), 600).await;
                 out.insert(t.clone(), envelope);
@@ -342,9 +337,9 @@ async fn fiber_node_item(s: &AppState, r: &Map<String, Value>, include_open_coun
             .ok()
             .map(|dt| {
                 let u = dt.and_utc();
-                let ms = (((u.timestamp() as f64)
-                    + (u.timestamp_subsec_nanos() as f64 / 1_000_000_000.0))
-                    * 1000.0) as i64;
+                let total_ns = (u.timestamp() as i128) * 1_000_000_000
+                    + (u.timestamp_subsec_nanos() as i128);
+                let ms = (((total_ns as f64) / 1_000_000_000.0) * 1000.0) as i64;
                 Value::String(ms.to_string())
             })
             .unwrap_or(Value::Null),
@@ -1281,9 +1276,9 @@ async fn pending_index(State(s): State<AppState>, Query(q): Query<Q>) -> Respons
                     .ok()
                     .map(|dt| {
                         let u = dt.and_utc();
-                        (((u.timestamp() as f64)
-                            + (u.timestamp_subsec_nanos() as f64 / 1_000_000_000.0))
-                            * 1000.0) as i64
+                        let total_ns = (u.timestamp() as i128) * 1_000_000_000
+                            + (u.timestamp_subsec_nanos() as i128);
+                        (((total_ns as f64) / 1_000_000_000.0) * 1000.0) as i64
                     })
                     .unwrap_or(0);
             let cap_val = get_str(r, "capacity_involved")
