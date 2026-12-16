@@ -18,7 +18,13 @@ fn e2(code: i64, title: &str, detail: &str, status: u16) -> Response {
     ))
 }
 fn notfound() -> Response {
-    (axum::http::StatusCode::NOT_FOUND, "").into_response()
+    let mut resp = Response::new(axum::body::Body::empty());
+    *resp.status_mut() = axum::http::StatusCode::NOT_FOUND;
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/vnd.api+json"),
+    );
+    resp
 }
 
 async fn generic_list(s: &AppState, q: &Q, table: &str, order: &str, where_c: &str) -> Response {

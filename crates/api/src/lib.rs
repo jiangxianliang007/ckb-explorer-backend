@@ -127,28 +127,34 @@ async fn etag_and_conditional_get(req: Request<Body>, next: Next) -> Response {
     Response::from_parts(parts, Body::from(bytes))
 }
 
-/// Collapse duplicate slashes in request path (`/api/v1//nets/version` -> `/api/v1/nets/version`)
-/// before Axum route matching, matching Rack/Rails routing behavior.
+/// Normalize request paths before Axum route matching, matching Rack/Rails routing:
+/// - Collapse duplicate slashes (`/api/v1//nets/version` -> `/api/v1/nets/version`).
+/// - Strip trailing slashes on non-root paths (`/api/v1/market_data/` -> `/api/v1/market_data`).
 fn collapse_duplicate_slashes(mut req: Request<Body>) -> Request<Body> {
     let uri = req.uri();
     let path = uri.path();
-    if path.contains("//") {
-        let mut collapsed = String::with_capacity(path.len());
+    let needs_collapse = path.contains("//");
+    let needs_trim = path.len() > 1 && path.ends_with('/');
+    if needs_collapse || needs_trim {
+        let mut normalized = String::with_capacity(path.len());
         let mut prev_slash = false;
         for ch in path.chars() {
             if ch == '/' {
                 if !prev_slash {
-                    collapsed.push(ch);
+                    normalized.push(ch);
                 }
                 prev_slash = true;
             } else {
-                collapsed.push(ch);
+                normalized.push(ch);
                 prev_slash = false;
             }
         }
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
         let new_paq = match uri.query() {
-            Some(q) => format!("{collapsed}?{q}"),
-            None => collapsed,
+            Some(q) => format!("{normalized}?{q}"),
+            None => normalized,
         };
         if let Ok(new_uri) = new_paq.parse::<Uri>() {
             *req.uri_mut() = new_uri;

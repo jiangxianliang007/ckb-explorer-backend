@@ -251,6 +251,7 @@ async fn address_txs(
     addr: &Map<String, Value>,
     page: i64,
     per: i64,
+    sort_dir: &str,
 ) -> (Vec<Map<String, Value>>, i64) {
     let aid: i64 = get_str(addr, "id").parse().unwrap_or(-1);
     let updated_ts = epoch_secs(addr, "updated_at");
@@ -260,7 +261,7 @@ async fn address_txs(
     } else {
         let c = count_bound(
             s,
-            "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
+            "SELECT count(*) AS c FROM account_books WHERE address_id = $1 AND block_number IS NOT NULL",
             &[int(aid)],
         )
         .await;
@@ -270,7 +271,7 @@ async fn address_txs(
     let rows = all_bound(
         s,
         &format!(
-            "SELECT t.*, ab.income AS ab_income FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 ORDER BY ab.ckb_transaction_id DESC LIMIT {} OFFSET {}",
+            "SELECT t.*, ab.income AS ab_income FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 AND ab.block_number IS NOT NULL ORDER BY ab.ckb_transaction_id {sort_dir} LIMIT {} OFFSET {}",
             per,
             (page - 1).max(0) * per
         ),
@@ -278,6 +279,20 @@ async fn address_txs(
     )
     .await;
     (rows, total)
+}
+fn meta_v1_with_limit(page: i64, per: i64, total: i64, max_limit: i64) -> Value {
+    let capped = total.min(max_limit);
+    let total_pages = if per > 0 {
+        (capped + per - 1) / per
+    } else {
+        0
+    };
+    let _ = page;
+    serde_json::json!({
+        "total": total,
+        "page_size": per,
+        "total_pages": total_pages,
+    })
 }
 fn txs_json_typed(rows: Vec<Map<String, Value>>, typ: &str, meta: Option<Value>) -> Response {
     let items: Vec<(Value, Value)> = rows
@@ -296,6 +311,15 @@ async fn txs_preview_json(
     per: i64,
     total: i64,
     with_income: bool,
+) -> Response {
+    txs_preview_json_opts(s, rows, meta_v1(page, per, total), with_income, None).await
+}
+async fn txs_preview_json_opts(
+    s: &AppState,
+    rows: Vec<Map<String, Value>>,
+    meta: Value,
+    with_income: bool,
+    address_replace: Option<(&str, &str)>,
 ) -> Response {
     let mut items = Vec::new();
     for r in &rows {
@@ -337,11 +361,21 @@ async fn txs_preview_json(
             ),
         ));
     }
-    json(v1_list(
-        items,
-        "ckb_transactions",
-        meta_v1(page, per, total),
-    ))
+    let body_val = v1_list(items, "ckb_transactions", meta);
+    if let Some((from_addr, to_addr)) = address_replace {
+        if !from_addr.is_empty() && from_addr != to_addr {
+            if let Ok(mut raw) = serde_json::to_string(&body_val) {
+                raw = raw.replace(from_addr, to_addr);
+                let mut resp = (axum::http::StatusCode::OK, raw).into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
+                );
+                return resp;
+            }
+        }
+    }
+    json(body_val)
 }
 async fn txs_json(
     s: &AppState,
@@ -1785,7 +1819,7 @@ async fn tx_query(
     if let Some(key) = addr_key {
         match find_address(&s, &key).await {
             Ok(a) => {
-                let (rows, total) = address_txs(&s, &a, page, per).await;
+                let (rows, total) = address_txs(&s, &a, page, per, "DESC").await;
                 return txs_preview_json(&s, rows, page, per, total, true).await;
             }
             Err(_) => return txs_json(&s, vec![], page, per, 0).await,
@@ -2299,12 +2333,70 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
         Ok(v) => v,
         Err(e) => return err(e),
     };
+    let offset = (page - 1).max(0) * per;
+    if kind != "dao" && kind != "udt" && kind != "pending" {
+        const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=5";
+        let sort_raw = q.get("sort").map(|x| x.as_str()).unwrap_or("time.desc");
+        let sort_dir = match sort_raw.split_once('.').map(|(_, o)| o) {
+            Some(o) if o.eq_ignore_ascii_case("desc") => "DESC",
+            _ => "ASC",
+        };
+        let is_ckb_or_hex =
+            id.starts_with("ckb1") || id.starts_with("ckt1") || (id.starts_with("0x") && id.len() == 66);
+        if !is_ckb_or_hex {
+            if let Some(ba) = one_bound(
+                &s,
+                "SELECT id FROM bitcoin_addresses WHERE address_hash = $1 LIMIT 1",
+                &[bytes(id.as_bytes().to_vec())],
+            )
+            .await
+            {
+                let ba_id = get_str(&ba, "id").parse::<i64>().unwrap_or(-1);
+                let rows_sql = format!(
+                    "SELECT t.* FROM ckb_transactions t JOIN btc_account_books bab ON bab.ckb_transaction_id = t.id WHERE bab.bitcoin_address_id = $1 ORDER BY bab.ckb_transaction_id {sort_dir} LIMIT {per} OFFSET {offset}"
+                );
+                let p1 = [int(ba_id)];
+                let p2 = [int(ba_id)];
+                let (rows, total) = tokio::join!(
+                    all_bound(&s, &rows_sql, &p1),
+                    count_bound(
+                        &s,
+                        "SELECT count(*) AS c FROM btc_account_books WHERE bitcoin_address_id = $1",
+                        &p2,
+                    ),
+                );
+                let meta = meta_v1_with_limit(page, per, total, 500);
+                return with_cache_control(
+                    txs_preview_json_opts(&s, rows, meta, false, None).await,
+                    CC,
+                );
+            }
+        }
+        let a = match find_address(&s, &id).await {
+            Ok(a) => a,
+            Err(r) => return with_cache_control(r, CC),
+        };
+        let (rows, total) = address_txs(&s, &a, page, per, sort_dir).await;
+        let db_addr = get_str(&a, "address_hash");
+        let replace = if (id.starts_with("ckb1") || id.starts_with("ckt1"))
+            && !db_addr.is_empty()
+            && db_addr != id
+        {
+            Some((db_addr.as_str(), id.as_str()))
+        } else {
+            None
+        };
+        let meta = meta_v1_with_limit(page, per, total, 500);
+        return with_cache_control(
+            txs_preview_json_opts(&s, rows, meta, true, replace).await,
+            CC,
+        );
+    }
     let a = match find_address(&s, &id).await {
         Ok(a) => a,
         Err(r) => return r,
     };
     let aid = get_str(&a, "id").parse::<i64>().unwrap_or(-1);
-    let offset = (page - 1).max(0) * per;
     match kind {
         "dao" => {
             let rows = all_bound(
@@ -2336,7 +2428,7 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
             .await;
             txs_preview_json(&s, rows, page, per, total, false).await
         }
-        "pending" => {
+        _ => {
             let rows = all_bound(
                 &s,
                 &format!("SELECT t.*, ab.income AS ab_income FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 ORDER BY t.id DESC LIMIT {per} OFFSET {offset}"),
@@ -2354,13 +2446,6 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
                 "max-age=10, public, must-revalidate, stale-while-revalidate=10",
             )
         }
-        _ => {
-            let (rows, total) = address_txs(&s, &a, page, per).await;
-            with_cache_control(
-                txs_preview_json(&s, rows, page, per, total, true).await,
-                "max-age=10, public, must-revalidate, stale-while-revalidate=5",
-            )
-        }
     }
 }
 async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
@@ -2370,7 +2455,16 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
     };
     let addrs = match find_addresses(&s, &id).await {
         Ok(v) => v,
-        Err(r) => return r,
+        Err(r) => {
+            return if live {
+                with_cache_control(
+                    r,
+                    "max-age=60, public, must-revalidate, stale-while-revalidate=10",
+                )
+            } else {
+                r
+            };
+        }
     };
     let aids: Vec<String> = addrs.iter().map(|a| get_str(a, "id")).collect();
     let table = if live {
@@ -3160,8 +3254,112 @@ async fn nets_show(State(s): State<AppState>, Path(id): Path<String>) -> Respons
         serde_json::json!({ id: v }),
     ))
 }
+/// Ruby `BigDecimal#to_s("F")` formatting for integer/decimal differences (`0` -> `"0.0"`, `123` -> `"123.0"`).
+fn ruby_bigdecimal_diff_str(a: &str, b: &str) -> String {
+    let da = a
+        .parse::<bigdecimal::BigDecimal>()
+        .unwrap_or_else(|_| bigdecimal::BigDecimal::from(0));
+    let db = b
+        .parse::<bigdecimal::BigDecimal>()
+        .unwrap_or_else(|_| bigdecimal::BigDecimal::from(0));
+    let diff = da - db;
+    let s = diff.to_plain_string();
+    if let Some((whole, frac)) = s.split_once('.') {
+        let trimmed = frac.trim_end_matches('0');
+        if trimmed.is_empty() {
+            format!("{whole}.0")
+        } else {
+            format!("{whole}.{trimmed}")
+        }
+    } else {
+        format!("{s}.0")
+    }
+}
+
+/// Exact port of Rails `DaoContract#estimated_apc(deposit_epoch, 2190)`.
+fn dao_estimated_apc(epoch_number: i64, epoch_index: i64, epoch_length: i64) -> String {
+    const GENESIS_ISSUANCE: f64 = 33_600_000_000.0;
+    const ANNUAL_PRIMARY_BASE: f64 = 4_200_000_000.0;
+    const EPOCHS_IN_YEAR: i64 = 2190;
+    const YEARS_IN_PERIOD: i64 = 4;
+    const EPOCHS_IN_PERIOD: f64 = 8760.0;
+    const SECONDARY_PER_EPOCH: f64 = 1_344_000_000.0 / 2190.0;
+
+    let alpha = |start_ep: i64| -> f64 {
+        let i = (((start_ep + 1) as f64) / EPOCHS_IN_PERIOD).floor() as i32;
+        let p = ANNUAL_PRIMARY_BASE / 2.0_f64.powi(i) / (EPOCHS_IN_YEAR as f64);
+        p / SECONDARY_PER_EPOCH
+    };
+    let primary_issuance = |num: i64| -> f64 {
+        let epochs = ((num as f64) / EPOCHS_IN_PERIOD).floor() as i32;
+        let mut sum = GENESIS_ISSUANCE;
+        for item in 0..epochs {
+            sum += (ANNUAL_PRIMARY_BASE * (YEARS_IN_PERIOD as f64)) / 2.0_f64.powi(item);
+        }
+        sum + (ANNUAL_PRIMARY_BASE
+            * (((num as f64) + 1.0 - (epochs as f64) * EPOCHS_IN_PERIOD)
+                / (EPOCHS_IN_YEAR as f64)))
+            / 2.0_f64.powi(epochs)
+    };
+    let secondary_issuance = |num: i64, idx: i64, len: i64| -> f64 {
+        let df = num + if len > 0 { idx / len } else { 0 };
+        let ep = if df > 0 { df + 1 } else { df };
+        (ep as f64) * SECONDARY_PER_EPOCH
+    };
+
+    let deposited_epochs = EPOCHS_IN_YEAR;
+    let end_epoch_number = epoch_number + deposited_epochs - 1;
+    let mut scaled_end = end_epoch_number;
+    let mut ratio = (end_epoch_number - epoch_number) / EPOCHS_IN_YEAR;
+    if ratio < 1 {
+        scaled_end = epoch_number + EPOCHS_IN_YEAR - 1;
+        ratio = 1;
+    }
+    let cp_start = (((epoch_number + 1) as f64) / EPOCHS_IN_PERIOD).ceil() * EPOCHS_IN_PERIOD;
+    let cp_end = (((scaled_end + 1) as f64) / EPOCHS_IN_PERIOD).floor() * EPOCHS_IN_PERIOD;
+    let cp_size = (((cp_end - cp_start) / EPOCHS_IN_PERIOD) + 1.0) as i64;
+    let mut checkpoints: Vec<i64> = if cp_size > 0 {
+        (0..cp_size)
+            .map(|idx| ((idx as f64) * EPOCHS_IN_PERIOD + cp_start - 1.0) as i64)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if checkpoints.is_empty() || checkpoints[0] > epoch_number {
+        checkpoints.insert(0, epoch_number);
+    }
+    if *checkpoints.last().unwrap_or(&0) < scaled_end {
+        checkpoints.push(scaled_end);
+    }
+    let scaled_idx = if epoch_length > 0 {
+        epoch_index * 1800 / epoch_length
+    } else {
+        0
+    };
+    let mut prod = 1.0_f64;
+    for win in checkpoints.windows(2) {
+        let s_num = win[0];
+        let e_num = win[1];
+        let a = alpha(s_num);
+        let sn = SECONDARY_PER_EPOCH * (((e_num + scaled_idx / 1800) - (s_num + scaled_idx / 1800)) as f64);
+        let tot = primary_issuance(s_num) + secondary_issuance(s_num, scaled_idx, 1800);
+        let r = (1.0 + (a + 1.0) * sn / tot).ln() / (a + 1.0);
+        prod *= 1.0 + r;
+    }
+    let rate = prod - 1.0;
+    let pct = (rate * 100.0) / (ratio as f64);
+    let truncated = (pct * 10_000.0).trunc() / 10_000.0;
+    let s = format!("{truncated:.4}");
+    let trimmed = s.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{trimmed}0")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 async fn contract_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    if id != "Nervos DAO" {
+    if id != "nervos_dao" {
         return e(
             1021,
             "Contract Not Found",
@@ -3169,19 +3367,61 @@ async fn contract_show(State(s): State<AppState>, Path(id): Path<String>) -> Res
             404,
         );
     }
-    let row = one_sql(&s, "SELECT * FROM dao_contracts ORDER BY id ASC LIMIT 1")
-        .await
-        .unwrap_or_default();
+    let (dc_opt, ds_opt, tip_opt) = tokio::join!(
+        one_sql(&s, "SELECT * FROM dao_contracts ORDER BY id ASC LIMIT 1"),
+        one_sql(
+            &s,
+            "SELECT total_dao_deposit, dao_depositors_count, unclaimed_compensation, claimed_compensation, average_deposit_time, mining_reward, deposit_compensation, treasury_amount FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1",
+        ),
+        one_sql(
+            &s,
+            "SELECT epoch, block_index_in_epoch, length FROM blocks ORDER BY number DESC LIMIT 1",
+        ),
+    );
+    let dc = dc_opt.unwrap_or_default();
+    let ds = ds_opt.unwrap_or_default();
+    let tip = tip_opt.unwrap_or_default();
+
+    let total_deposit = get_str(&dc, "total_deposit");
+    let depositors_count = get_str(&dc, "depositors_count");
+    let unclaimed_comp = get_str(&dc, "unclaimed_compensation");
+    let claimed_comp = get_str(&dc, "claimed_compensation");
+
+    let deposit_changes = ruby_bigdecimal_diff_str(&total_deposit, &get_str(&ds, "total_dao_deposit"));
+    let depositor_changes =
+        ruby_bigdecimal_diff_str(&depositors_count, &get_str(&ds, "dao_depositors_count"));
+    let unclaimed_changes =
+        ruby_bigdecimal_diff_str(&unclaimed_comp, &get_str(&ds, "unclaimed_compensation"));
+    let claimed_changes =
+        ruby_bigdecimal_diff_str(&claimed_comp, &get_str(&ds, "claimed_compensation"));
+
+    let ep_num = get_i64(&tip, "epoch");
+    let ep_idx = get_i64(&tip, "block_index_in_epoch");
+    let ep_len = {
+        let l = get_i64(&tip, "length");
+        if l > 0 { l } else { 1800 }
+    };
+    let estimated_apc = dao_estimated_apc(ep_num, ep_idx, ep_len);
+    let cid = match dc.get("id") {
+        Some(v) if !v.is_null() => row_id(&dc),
+        _ => Value::String("1".to_string()),
+    };
     let a = serde_json::json!({
-        "total_deposit": crate::http::get_str(&row,"total_deposit"), "depositors_count": crate::http::get_str(&row,"depositors_count"),
-        "deposit_changes": crate::http::get_str(&row,"deposit_changes"), "unclaimed_compensation_changes": crate::http::get_str(&row,"unclaimed_compensation_changes"),
-        "claimed_compensation_changes": crate::http::get_str(&row,"claimed_compensation_changes"), "depositor_changes": crate::http::get_str(&row,"depositor_changes"),
-        "unclaimed_compensation": crate::http::get_str(&row,"unclaimed_compensation"), "claimed_compensation": crate::http::get_str(&row,"claimed_compensation"),
-        "average_deposit_time": crate::http::get_str(&row,"average_deposit_time"), "mining_reward": crate::http::get_str(&row,"mining_reward"),
-        "deposit_compensation": crate::http::get_str(&row,"deposit_compensation"), "treasury_amount": crate::http::get_str(&row,"treasury_amount"),
-        "estimated_apc": crate::http::get_str(&row,"estimated_apc"),
+        "total_deposit": total_deposit,
+        "depositors_count": depositors_count,
+        "deposit_changes": deposit_changes,
+        "unclaimed_compensation_changes": unclaimed_changes,
+        "claimed_compensation_changes": claimed_changes,
+        "depositor_changes": depositor_changes,
+        "unclaimed_compensation": unclaimed_comp,
+        "claimed_compensation": claimed_comp,
+        "average_deposit_time": get_str(&ds, "average_deposit_time"),
+        "mining_reward": get_str(&ds, "mining_reward"),
+        "deposit_compensation": get_str(&ds, "deposit_compensation"),
+        "treasury_amount": get_str(&ds, "treasury_amount"),
+        "estimated_apc": estimated_apc,
     });
-    json(v1_data(&row_id(&row), "nervos_dao", a))
+    json(v1_data(&cid, "nervos_dao", a))
 }
 async fn contract_txs(
     State(s): State<AppState>,
@@ -3721,9 +3961,107 @@ async fn monetary(
         "max-age=3600, public, stale-while-revalidate=600, stale-if-error=3600",
     )
 }
+fn parse_dao_fields(dao_hex: &str) -> Option<(u64, u64, u64, u64)> {
+    let raw = hex_bytes(dao_hex)?;
+    if raw.len() < 32 {
+        return None;
+    }
+    let c_i = u64::from_le_bytes(raw[0..8].try_into().ok()?);
+    let ar_i = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+    let s_i = u64::from_le_bytes(raw[16..24].try_into().ok()?);
+    let u_i = u64::from_le_bytes(raw[24..32].try_into().ok()?);
+    Some((c_i, ar_i, s_i, u_i))
+}
+
+fn shannons_to_ckb_str(shannons: i128) -> String {
+    let neg = shannons < 0;
+    let abs = shannons.unsigned_abs();
+    let whole = abs / 100_000_000;
+    let frac = abs % 100_000_000;
+    let sign = if neg { "-" } else { "" };
+    if frac == 0 {
+        format!("{sign}{whole}.0")
+    } else {
+        let frac_s = format!("{frac:08}");
+        let trimmed = frac_s.trim_end_matches('0');
+        format!("{sign}{whole}.{trimmed}")
+    }
+}
+
+async fn compute_market_data(s: &AppState) -> Option<(String, String)> {
+    const BURN_QUOTA: i128 = 840_000_000_000_000_000;
+    const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
+
+    let tip = one_sql(
+        s,
+        "SELECT number, timestamp, dao FROM blocks ORDER BY number DESC LIMIT 1",
+    )
+    .await?;
+    let (c_i, tip_ar_i, s_i, _u_i) = parse_dao_fields(&get_str(&tip, "dao"))?;
+    let tip_ts = get_i64(&tip, "timestamp");
+
+    // Bug bounty address balance
+    let bug_bounty_locked: i128 = if let Ok(addr) = find_address(s, BUG_BOUNTY_ADDR).await {
+        get_str(&addr, "balance").parse::<i128>().unwrap_or(0)
+    } else {
+        0
+    };
+
+    // Unmade DAO interests (cached 1 day in Redis matching Rails `MarketData#unmade_dao_interests`)
+    let cache_key = "rust:market_data:unmade_dao_interests";
+    let unmade: i128 = if let Some(cached) = s.cache_get(cache_key).await {
+        cached.parse::<i128>().unwrap_or(0)
+    } else {
+        let rows = all_bound(
+            s,
+            "SELECT co.capacity, co.occupied_capacity, COALESCE(co.dao, b.dao) AS dep_dao \
+             FROM dao_events de \
+             JOIN cell_outputs_live co ON co.ckb_transaction_id = de.ckb_transaction_id AND co.cell_index = de.cell_index \
+             LEFT JOIN blocks b ON b.id = co.block_id \
+             WHERE de.status = 1 AND de.event_type = 0 AND de.consumed_transaction_id IS NULL AND de.block_timestamp <= $1",
+            &[int(tip_ts)],
+        )
+        .await;
+        let mut total_interest: i128 = 0;
+        for r in &rows {
+            if let Some((_, dep_ar_i, _, _)) = parse_dao_fields(&get_str(r, "dep_dao")) {
+                if dep_ar_i > 0 {
+                    let cap = get_str(r, "capacity").parse::<i128>().unwrap_or(0);
+                    let occ = get_str(r, "occupied_capacity").parse::<i128>().unwrap_or(0);
+                    let gen_cap = (cap - occ).max(0);
+                    let interest = gen_cap * (tip_ar_i as i128) / (dep_ar_i as i128) - gen_cap;
+                    total_interest += interest;
+                }
+            }
+        }
+        s.cache_put(cache_key, &total_interest.to_string(), 86400)
+            .await;
+        total_interest
+    };
+
+    let c_i = c_i as i128;
+    let s_i = s_i as i128;
+    let total_supply_shannons = c_i - BURN_QUOTA - (s_i - unmade);
+    let circulating_supply_shannons = c_i - s_i - BURN_QUOTA - bug_bounty_locked;
+    Some((
+        shannons_to_ckb_str(total_supply_shannons),
+        shannons_to_ckb_str(circulating_supply_shannons),
+    ))
+}
+
 async fn market_index(State(s): State<AppState>) -> Response {
-    let row = one_sql(&s, "SELECT total_supply, circulating_supply FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1").await.unwrap_or_default();
-    let v = serde_json::json!({"total_supply": row.get("total_supply").cloned().unwrap_or(Value::Null), "circulating_supply": row.get("circulating_supply").cloned().unwrap_or(Value::Null)});
+    let v = if let Some((total_supply, circulating_supply)) = compute_market_data(&s).await {
+        serde_json::json!({
+            "total_supply": total_supply,
+            "circulating_supply": circulating_supply,
+        })
+    } else {
+        let row = one_sql(&s, "SELECT total_supply, circulating_supply FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1").await.unwrap_or_default();
+        serde_json::json!({
+            "total_supply": row.get("total_supply").cloned().unwrap_or(Value::Null),
+            "circulating_supply": row.get("circulating_supply").cloned().unwrap_or(Value::Null),
+        })
+    };
     with_cache_control(
         json(v),
         "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600",
@@ -3733,15 +4071,23 @@ async fn market_show(State(s): State<AppState>, Path(id): Path<String>) -> Respo
     if !["total_supply", "circulating_supply"].contains(&id.as_str()) {
         return (axum::http::StatusCode::NO_CONTENT).into_response();
     }
-    let row = one_sql(
-        &s,
-        &format!(
-            "SELECT {id} AS v FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1"
-        ),
-    )
-    .await
-    .unwrap_or_default();
-    let v = row.get("v").cloned().unwrap_or(Value::Null);
+    let v = if let Some((total_supply, circulating_supply)) = compute_market_data(&s).await {
+        if id == "total_supply" {
+            Value::String(total_supply)
+        } else {
+            Value::String(circulating_supply)
+        }
+    } else {
+        let row = one_sql(
+            &s,
+            &format!(
+                "SELECT {id} AS v FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1"
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        row.get("v").cloned().unwrap_or(Value::Null)
+    };
     with_cache_control(
         json(v),
         "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600",
@@ -4324,4 +4670,24 @@ pub fn v1_skip_router() -> Router<AppState> {
         .route("/market_data", get(market_index))
         .route("/market_data/{id}", get(market_show))
         .route("/external/stats/{id}", get(external_stats))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dao_estimated_apc, ruby_bigdecimal_diff_str, shannons_to_ckb_str};
+
+    #[test]
+    fn computes_dao_apc_and_market_data_formatting() {
+        assert_eq!(dao_estimated_apc(15483, 500, 1800), "1.9764");
+        assert_eq!(ruby_bigdecimal_diff_str("100", "100"), "0.0");
+        assert_eq!(
+            ruby_bigdecimal_diff_str("851576478136279359", "851966473136440455"),
+            "-389995000161096.0"
+        );
+        assert_eq!(
+            shannons_to_ckb_str(5_009_473_486_934_246_764),
+            "50094734869.34246764"
+        );
+        assert_eq!(shannons_to_ckb_str(100_000_000), "1.0");
+    }
 }

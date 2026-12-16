@@ -316,6 +316,38 @@ async fn v1_skip_header_routes() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
+    // Trailing slash normalizes to /api/v1/market_data
+    let r = app()
+        .oneshot(plain("GET", "/api/v1/market_data/"))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    // /api/v1/contracts/nervos_dao returns 200; unknown contract returns 404 code 1021
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/contracts/nervos_dao"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["data"]["type"], "nervos_dao");
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/contracts/unknown"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(r).await[0]["code"], 1021);
+    // V2 empty 404 emits application/vnd.api+json matching Rails head :not_found
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/nft/collections/0xdeadbeef/items/NaN"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.api+json")
+    );
 }
 #[tokio::test]
 async fn v1_csv_headers() {

@@ -232,9 +232,13 @@ pub fn tx_preview_attrs(
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&created_raw, "%Y-%m-%d %H:%M:%S%.f")
         {
             let utc = dt.and_utc();
+            // Match Ruby `(object.created_at.to_f * 1000).to_i.to_s` (IEEE-754 f64 multiply then truncate)
+            let ruby_to_f =
+                (utc.timestamp() as f64) + (utc.timestamp_subsec_nanos() as f64 / 1_000_000_000.0);
+            let ruby_ms = (ruby_to_f * 1000.0) as i64;
             (
                 utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
-                utc.timestamp_millis().to_string(),
+                ruby_ms.to_string(),
             )
         } else {
             (created_raw, "0".to_string())

@@ -244,7 +244,7 @@ async fn all_routes_against_seeded_pg() {
         "/api/v1/statistic_info_charts".into(),
         "/api/v1/nets".into(),
         "/api/v1/nets/version".into(),
-        "/api/v1/contracts/Nervos%20DAO".into(),
+        "/api/v1/contracts/nervos_dao".into(),
         "/api/v1/contract_transactions/download_csv".into(),
         format!("/api/v1/contract_transactions/{TYPE_HASH}"),
         "/api/v1/dao_contract_transactions/1".into(),
