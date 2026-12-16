@@ -4430,16 +4430,43 @@ fn fn_stringify(v: &Value) -> Value {
     }
 }
 
-fn trunc8(v: f64) -> String {
-    let t = (v * 1e8).trunc() / 1e8;
-    let mut s = format!("{t:.8}");
-    while s.contains('.') && s.ends_with('0') {
+fn parse_scaled8(s: &str) -> i128 {
+    let neg = s.starts_with('-');
+    let body = s.strip_prefix('-').unwrap_or(s);
+    let (whole, frac) = match body.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (body, ""),
+    };
+    let w: i128 = whole.parse().unwrap_or(0);
+    let mut frac_padded = String::with_capacity(8);
+    for ch in frac.chars().take(8) {
+        frac_padded.push(ch);
+    }
+    while frac_padded.len() < 8 {
+        frac_padded.push('0');
+    }
+    let f: i128 = frac_padded.parse().unwrap_or(0);
+    let total = w * 100_000_000 + f;
+    if neg { -total } else { total }
+}
+
+fn format_scaled8(n: i128) -> String {
+    let neg = n < 0;
+    let abs = n.abs();
+    let whole = abs / 100_000_000;
+    let frac = abs % 100_000_000;
+    let mut s = format!("{whole}.{frac:08}");
+    while s.ends_with('0') {
         s.pop();
     }
     if s.ends_with('.') {
         s.push('0');
     }
-    s
+    if neg { format!("-{s}") } else { s }
+}
+
+fn trunc8(v: f64) -> String {
+    format_scaled8((v * 1e8).trunc() as i128)
 }
 fn primary_monthly(max_year: usize) -> Vec<f64> {
     let mut v = Vec::new();
@@ -4581,11 +4608,7 @@ async fn monetary(
             let series: Vec<Value> = nom
                 .iter()
                 .zip(apc.iter())
-                .map(|(n, a2)| {
-                    let nv: f64 = n.parse().unwrap_or(0.0);
-                    let av: f64 = a2.parse().unwrap_or(0.0);
-                    Value::String(trunc8(nv - av))
-                })
+                .map(|(n, a2)| Value::String(format_scaled8(parse_scaled8(n) - parse_scaled8(a2))))
                 .collect();
             a.insert("real_inflation_rate".into(), Value::Array(series));
         } else if raw_key == "nominal_apc" {

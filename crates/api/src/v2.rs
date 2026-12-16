@@ -3354,6 +3354,13 @@ async fn rgb_top_holders(State(s): State<AppState>, Path(id): Path<String>) -> R
     )
 }
 async fn udt_hourly_index(State(s): State<AppState>, Query(_q): Query<Q>) -> Response {
+    const CC: &str = "max-age=900, public, stale-while-revalidate=300, stale-if-error=300";
+    const CACHE_KEY: &str = "rust:v2:udt_hourly_statistics";
+    if let Some(cached) = s.cache_get(CACHE_KEY).await {
+        if let Ok(v) = serde_json::from_str::<Value>(&cached) {
+            return with_cache_control(json(v), CC);
+        }
+    }
     let rows = all(
         &s,
         "SELECT created_at_unixtimestamp, COALESCE(SUM(ckb_transactions_count), 0)::bigint::text AS ckb_transactions_count, COALESCE(SUM(holders_count), 0)::bigint::text AS holders_count FROM udt_hourly_statistics GROUP BY created_at_unixtimestamp ORDER BY created_at_unixtimestamp ASC",
@@ -3369,10 +3376,11 @@ async fn udt_hourly_index(State(s): State<AppState>, Query(_q): Query<Q>) -> Res
             })
         })
         .collect();
-    with_cache_control(
-        json(v2_data(Value::Array(data))),
-        "max-age=900, public, stale-while-revalidate=300, stale-if-error=300",
-    )
+    let payload = v2_data(Value::Array(data));
+    if !rows.is_empty() {
+        s.cache_put(CACHE_KEY, &payload.to_string(), 300).await;
+    }
+    with_cache_control(json(payload), CC)
 }
 async fn udt_hourly_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     const CC: &str = "max-age=900, public, stale-while-revalidate=300, stale-if-error=300";
@@ -3525,10 +3533,17 @@ async fn script_general(State(s): State<AppState>, Query(q): Query<Q>) -> Respon
             &[int(deployed_id)],
         )
         .await;
-        let capacity_deployed = deployed
-            .as_ref()
-            .map(|d| get_str(d, "capacity"))
-            .unwrap_or_else(|| "0".into());
+        let capacity_deployed = {
+            let raw = deployed
+                .as_ref()
+                .map(|d| get_str(d, "capacity"))
+                .unwrap_or_else(|| "0".into());
+            if raw.contains('.') {
+                raw
+            } else {
+                format!("{raw}.0")
+            }
+        };
         let is_dead = deployed
             .as_ref()
             .map(|d| get_i64(d, "status") == 1)
@@ -3541,7 +3556,7 @@ async fn script_general(State(s): State<AppState>, Query(q): Query<Q>) -> Respon
         )
         .await
         .map(|c| format!("{}-{}", get_str(&c, "tx_hash"), get_i64(&c, "cell_index")))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "-".into());
         let dep_type = r
             .get("dep_type")
             .and_then(|v| enum_name("dep_type", v).or_else(|| Some(v.clone())))
@@ -3627,20 +3642,44 @@ fn cell_pick(m: &Map<String, Value>) -> Value {
     Value::Object(o)
 }
 async fn script_tx_item(s: &AppState, r: &Map<String, Value>) -> Value {
-    let ins = crate::v1::display_cells_pub(s, r, true).await;
-    let outs = crate::v1::display_cells_pub(s, r, false).await;
-    let (wits, deps, hdeps) = crate::v1::tx_detail_parts(s, r).await;
     let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
-    let id_list = |rows: Vec<Map<String, Value>>, col: &str| -> Value {
-        Value::Array(
-            rows.iter()
-                .map(|x| match x.get(col) {
-                    Some(Value::String(st)) => Value::String(st.clone()),
-                    Some(Value::Number(n)) => Value::Number(n.clone()),
-                    _ => Value::Null,
+    let p_txid = [int(txid)];
+    let (ins, outs, (_wits_str, deps, hdeps), wit_rows) = tokio::join!(
+        crate::v1::display_cells_pub(s, r, true),
+        crate::v1::display_cells_pub(s, r, false),
+        crate::v1::tx_detail_parts(s, r),
+        all_bound(
+            s,
+            "SELECT id, encode(data, 'hex') AS d, ckb_transaction_id, \"index\" FROM witnesses WHERE ckb_transaction_id = $1 ORDER BY \"index\" ASC",
+            &p_txid,
+        ),
+    );
+    let wits = Value::Array(
+        wit_rows
+            .iter()
+            .map(|w| {
+                serde_json::json!({
+                    "id": get_i64(w, "id"),
+                    "data": format!("0x{}", get_str(w, "d")),
+                    "ckb_transaction_id": get_i64(w, "ckb_transaction_id"),
+                    "index": get_i64(w, "index"),
                 })
-                .collect(),
-        )
+            })
+            .collect(),
+    );
+    let int_val = |m: &Map<String, Value>, col: &str| -> Value {
+        match m.get(col) {
+            Some(Value::Number(n)) => Value::Number(n.clone()),
+            Some(Value::String(st)) => st
+                .parse::<i64>()
+                .map(|n| Value::Number(n.into()))
+                .unwrap_or_else(|_| Value::String(st.clone())),
+            Some(v) => v.clone(),
+            None => Value::Null,
+        }
+    };
+    let id_list = |rows: Vec<Map<String, Value>>, col: &str| -> Value {
+        Value::Array(rows.iter().map(|x| int_val(x, col)).collect())
     };
     let contained_address_ids = id_list(
         all_bound(
@@ -3680,22 +3719,22 @@ async fn script_tx_item(s: &AppState, r: &Map<String, Value>) -> Value {
     );
     let (is_rgb, has_btc_vout, rgb_txid, _rgb_step) = crate::v1::tx_rgb_flags_pub(s, txid).await;
     serde_json::json!({
-        "id": r.get("id").cloned().unwrap_or(Value::Null),
+        "id": int_val(r, "id"),
         "tx_hash": r.get("tx_hash").cloned().unwrap_or(Value::Null),
-        "block_id": r.get("block_id").cloned().unwrap_or(Value::Null),
-        "block_number": r.get("block_number").cloned().unwrap_or(Value::Null),
-        "block_timestamp": r.get("block_timestamp").cloned().unwrap_or(Value::Null),
-        "transaction_fee": r.get("transaction_fee").cloned().unwrap_or(Value::Null),
+        "block_id": int_val(r, "block_id"),
+        "block_number": int_val(r, "block_number"),
+        "block_timestamp": int_val(r, "block_timestamp"),
+        "transaction_fee": int_val(r, "transaction_fee"),
         "is_cellbase": r.get("is_cellbase").cloned().unwrap_or(Value::Null),
         "header_deps": hdeps, "cell_deps": deps, "witnesses": wits,
-        "live_cell_changes": r.get("live_cell_changes").cloned().unwrap_or(Value::Null),
-        "capacity_involved": r.get("capacity_involved").cloned().unwrap_or(Value::Null),
+        "live_cell_changes": int_val(r, "live_cell_changes"),
+        "capacity_involved": int_val(r, "capacity_involved"),
         "contained_address_ids": contained_address_ids,
         "tags": r.get("tags").cloned().unwrap_or(Value::Null),
         "contained_udt_ids": contained_udt_ids,
         "dao_address_ids": dao_address_ids,
         "udt_address_ids": udt_address_ids,
-        "bytes": r.get("bytes").cloned().unwrap_or(Value::Null),
+        "bytes": int_val(r, "bytes"),
         "tx_status": match r.get("tx_status") { Some(Value::Number(n)) => Value::String(match n.as_i64() { Some(0) => "pending".into(), Some(1) => "proposed".into(), Some(2) => "committed".into(), Some(3) => "rejected".into(), _ => "committed".into() }), other => other.cloned().unwrap_or(Value::Null) },
         "display_inputs": ins, "display_outputs": outs,
         "is_rgb_transaction": is_rgb, "is_btc_time_lock": has_btc_vout, "rgb_txid": rgb_txid,
