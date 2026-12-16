@@ -552,7 +552,11 @@ async fn display_io(s: AppState, id: String, q: Q, inputs: bool) -> Response {
         .skip(start)
         .take(per as usize)
         .collect();
-    let resp = json(serde_json::json!({"data": slice, "meta": {"total": total, "page_size": per}}));
+    let page_size_val = match q.get("page_size") {
+        Some(raw) if !raw.is_empty() => Value::String(raw.clone()),
+        _ => Value::Number(10.into()),
+    };
+    let resp = json(serde_json::json!({"data": slice, "meta": {"total": total, "page_size": page_size_val}}));
     with_cache_control(resp, "max-age=15, public, must-revalidate")
 }
 async fn pending_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
@@ -791,20 +795,123 @@ async fn nft_holders(
     }
 }
 async fn nft_items_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let (page, per) = match pagination(&q) {
-        Ok(v) => v,
-        Err(e) => return err(e),
-    };
-    match page_rows(&s, "token_items", "id", false, page, per, "").await {
-        Ok((rows, total)) => {
-            let mut items = Vec::new();
-            for r in &rows {
-                items.push(token_item_item(&s, r).await);
+    let page: i64 = q
+        .get("page")
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let per: i64 = q
+        .get("items")
+        .or_else(|| q.get("page_size"))
+        .or_else(|| q.get("per_page"))
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| (1..=100).contains(&n))
+        .unwrap_or(20);
+    let mut conds: Vec<String> = vec!["ti.status = 1".to_string()];
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut next_idx = 1usize;
+
+    if let Some(owner) = q.get("owner").filter(|v| !v.is_empty()) {
+        match crate::v1::find_address(&s, owner).await {
+            Ok(a) => {
+                let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
+                conds.push(format!("ti.owner_id = ${next_idx}"));
+                params.push(int(aid));
+                next_idx += 1;
             }
-            json(v2_list(items, total, per))
+            Err(_) => {
+                return e2(
+                    2009,
+                    "address not found",
+                    "No address found by given address hash or lock hash",
+                    404,
+                );
+            }
         }
-        Err(_) => notfound(),
     }
+    if let Some(cid_raw) = q.get("collection_id").filter(|v| !v.is_empty()) {
+        let cid_opt = if let Ok(n) = cid_raw.parse::<i64>() {
+            Some(n)
+        } else {
+            one_bound(
+                &s,
+                "SELECT id FROM token_collections WHERE sn = $1 LIMIT 1",
+                &[txt(cid_raw)],
+            )
+            .await
+            .and_then(|r| get_str(&r, "id").parse::<i64>().ok())
+        };
+        if let Some(cid) = cid_opt {
+            conds.push(format!("ti.collection_id = ${next_idx}"));
+            params.push(int(cid));
+            next_idx += 1;
+        } else {
+            conds.push("1 = 0".to_string());
+        }
+    }
+    if let Some(std_val) = q.get("standard").filter(|v| !v.is_empty()) {
+        conds.push(format!("tc.standard = ${next_idx}"));
+        params.push(txt(std_val));
+        next_idx += 1;
+    }
+    if let Some(tid) = q.get("token_id").filter(|v| !v.is_empty()) {
+        if let Ok(n) = tid.parse::<i64>() {
+            conds.push(format!("ti.token_id = ${next_idx}"));
+            params.push(int(n));
+        } else {
+            conds.push("1 = 0".to_string());
+        }
+    }
+
+    let where_sql = conds.join(" AND ");
+    let offset = (page - 1).max(0) * per;
+    let list_sql = format!(
+        "SELECT ti.* FROM token_items ti JOIN token_collections tc ON tc.id = ti.collection_id WHERE {where_sql} ORDER BY ti.token_id ASC LIMIT {per} OFFSET {offset}"
+    );
+    let cnt_sql = format!(
+        "SELECT count(*) AS c FROM token_items ti JOIN token_collections tc ON tc.id = ti.collection_id WHERE {where_sql}"
+    );
+    let (rows, total) = tokio::join!(
+        all_bound(&s, &list_sql, &params),
+        count_bound(&s, &cnt_sql, &params),
+    );
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        items.push(token_item_item(&s, r).await);
+    }
+    let pages = if total == 0 {
+        1
+    } else {
+        (total + per - 1) / per
+    };
+    let in_count = items.len() as i64;
+    let from = if in_count == 0 { 0 } else { offset + 1 };
+    let to = if in_count == 0 { 0 } else { offset + in_count };
+    let prev = if page > 1 && page <= pages {
+        Value::Number((page - 1).into())
+    } else {
+        Value::Null
+    };
+    let next = if page < pages {
+        Value::Number((page + 1).into())
+    } else {
+        Value::Null
+    };
+    json(serde_json::json!({
+        "data": items,
+        "pagination": {
+            "count": total,
+            "page": page,
+            "items": per,
+            "pages": pages,
+            "last": pages,
+            "in": in_count,
+            "from": from,
+            "to": to,
+            "prev": prev,
+            "next": next,
+        }
+    }))
 }
 async fn nft_item_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     // id is token_id within collection scope in legacy nested route; standalone fallback by id/token_id

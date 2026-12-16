@@ -22,10 +22,35 @@ fn add_big(a: &Map<String, Value>, x: &str, y: &str) -> String {
     (p(x) + p(y)).to_string()
 }
 
+fn int_or_null(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        Some(Value::String(s)) => s
+            .parse::<i64>()
+            .map(|n| Value::Number(n.into()))
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+pub fn trim_decimal_str(s: &str) -> String {
+    if !s.contains('.') {
+        return s.to_string();
+    }
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn block_attrs(
     m: &Map<String, Value>,
-    largest_block_size: Value,
-    max_block_cycles: Value,
+    largest_block_in_epoch: Value,
+    largest_block: Value,
+    max_cycles_in_epoch: Value,
+    max_cycles: Value,
 ) -> Value {
     let mut a = pick(
         m,
@@ -34,10 +59,20 @@ pub fn block_attrs(
             "uncle_block_hashes",
             "miner_hash",
             "transactions_root",
-            "reward_status",
-            "received_tx_fee_status",
             "miner_message",
         ],
+    );
+    a.insert(
+        "reward_status".into(),
+        m.get("reward_status")
+            .and_then(|v| enum_name("reward_status", v).or_else(|| Some(v.clone())))
+            .unwrap_or(Value::Null),
+    );
+    a.insert(
+        "received_tx_fee_status".into(),
+        m.get("received_tx_fee_status")
+            .and_then(|v| enum_name("received_tx_fee_status", v).or_else(|| Some(v.clone())))
+            .unwrap_or(Value::Null),
     );
     for k in [
         "number",
@@ -53,22 +88,23 @@ pub fn block_attrs(
         "total_cell_capacity",
         "received_tx_fee",
         "epoch",
-        "block_index_in_epoch",
         "nonce",
         "difficulty",
     ] {
-        a.insert(
-            k.into(),
-            sfield(
-                m,
-                if k == "block_index_in_epoch" {
-                    "block_index_in_epoch"
-                } else {
-                    k
-                },
-            ),
-        );
+        a.insert(k.into(), sfield(m, k));
     }
+    let block_index = if let Some(v) = m.get("block_index_in_epoch").filter(|v| !v.is_null()) {
+        match v {
+            Value::String(s) => Value::String(s.clone()),
+            Value::Number(n) => Value::String(n.to_string()),
+            _ => Value::String("0".into()),
+        }
+    } else {
+        let num = get_i64(m, "number");
+        let start = get_i64(m, "start_number");
+        Value::String((num - start).max(0).to_string())
+    };
+    a.insert("block_index_in_epoch".into(), block_index);
     a.insert(
         "transactions_count".into(),
         sfield(m, "ckb_transactions_count"),
@@ -77,18 +113,18 @@ pub fn block_attrs(
         "miner_reward".into(),
         Value::String(add_big(m, "received_tx_fee", "reward")),
     );
+    a.insert("size".into(), int_or_null(m.get("block_size")));
     a.insert(
-        "size".into(),
-        m.get("block_size").cloned().unwrap_or(Value::Null),
+        "largest_block_in_epoch".into(),
+        int_or_null(Some(&largest_block_in_epoch)),
     );
-    a.insert("largest_block_in_epoch".into(), largest_block_size.clone());
-    a.insert("largest_block".into(), largest_block_size);
+    a.insert("largest_block".into(), int_or_null(Some(&largest_block)));
+    a.insert("cycles".into(), int_or_null(m.get("cycles")));
     a.insert(
-        "cycles".into(),
-        m.get("cycles").cloned().unwrap_or(Value::Null),
+        "max_cycles_in_epoch".into(),
+        int_or_null(Some(&max_cycles_in_epoch)),
     );
-    a.insert("max_cycles_in_epoch".into(), max_block_cycles.clone());
-    a.insert("max_cycles".into(), max_block_cycles);
+    a.insert("max_cycles".into(), int_or_null(Some(&max_cycles)));
     Value::Object(a)
 }
 
@@ -114,8 +150,18 @@ pub fn tx_attrs(
     is_btc_time: bool,
     rgb_txid: Value,
     rgb_step: Value,
+    largest_tx_in_epoch: Value,
+    largest_tx: Value,
+    max_cycles_in_epoch: Value,
+    max_cycles: Value,
 ) -> Value {
-    let mut a = pick(m, &["is_cellbase", "tx_status"]);
+    let mut a = pick(m, &["is_cellbase"]);
+    let tx_status = m
+        .get("tx_status")
+        .and_then(|v| enum_name("tx_status", v).or_else(|| Some(v.clone())))
+        .unwrap_or(Value::Null);
+    let is_rejected = tx_status.as_str() == Some("rejected");
+    a.insert("tx_status".into(), tx_status);
     a.insert(
         "transaction_hash".into(),
         m.get("tx_hash").cloned().unwrap_or(Value::Null),
@@ -132,15 +178,27 @@ pub fn tx_attrs(
         a.insert("witnesses".into(), witnesses);
         a.insert("cell_deps".into(), cell_deps);
         a.insert("header_deps".into(), header_deps);
-        a.insert("detailed_message".into(), Value::Null);
         a.insert(
-            "bytes".into(),
-            m.get("bytes").cloned().unwrap_or(Value::Null),
+            "detailed_message".into(),
+            if is_rejected {
+                m.get("detailed_message").cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
         );
+        a.insert("income".into(), Value::Null);
+        a.insert("bytes".into(), int_or_null(m.get("bytes")));
         a.insert(
-            "cycles".into(),
-            m.get("cycles").cloned().unwrap_or(Value::Null),
+            "largest_tx_in_epoch".into(),
+            int_or_null(Some(&largest_tx_in_epoch)),
         );
+        a.insert("largest_tx".into(), int_or_null(Some(&largest_tx)));
+        a.insert("cycles".into(), int_or_null(m.get("cycles")));
+        a.insert(
+            "max_cycles_in_epoch".into(),
+            int_or_null(Some(&max_cycles_in_epoch)),
+        );
+        a.insert("max_cycles".into(), int_or_null(Some(&max_cycles)));
         a.insert("is_rgb_transaction".into(), Value::Bool(is_rgb));
         a.insert("is_btc_time_lock".into(), Value::Bool(is_btc_time));
         a.insert("rgb_txid".into(), rgb_txid);
@@ -156,8 +214,53 @@ pub fn tx_attrs(
     Value::Object(a)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn tx_preview_attrs(
+    m: &Map<String, Value>,
+    display_inputs: Value,
+    display_outputs: Value,
+    display_inputs_count: i64,
+    display_outputs_count: i64,
+    income: Value,
+    is_rgb: bool,
+    is_btc_time: bool,
+    rgb_txid: Value,
+    rgb_step: Value,
+) -> Value {
+    let created_raw = get_str(m, "created_at");
+    let (created_at_str, create_ts_str) =
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&created_raw, "%Y-%m-%d %H:%M:%S%.f")
+        {
+            let utc = dt.and_utc();
+            (
+                utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                utc.timestamp_millis().to_string(),
+            )
+        } else {
+            (created_raw, "0".to_string())
+        };
+    serde_json::json!({
+        "is_cellbase": m.get("is_cellbase").cloned().unwrap_or(Value::Bool(false)),
+        "transaction_hash": m.get("tx_hash").cloned().unwrap_or(Value::Null),
+        "block_number": sfield(m, "block_number"),
+        "block_timestamp": sfield(m, "block_timestamp"),
+        "display_inputs_count": display_inputs_count,
+        "display_outputs_count": display_outputs_count,
+        "display_inputs": display_inputs,
+        "display_outputs": display_outputs,
+        "income": income,
+        "is_rgb_transaction": is_rgb,
+        "is_btc_time_lock": is_btc_time,
+        "rgb_txid": rgb_txid,
+        "rgb_transfer_step": rgb_step,
+        "created_at": created_at_str,
+        "create_timestamp": create_ts_str,
+    })
+}
+
 pub fn address_attrs(
     m: &Map<String, Value>,
+    query_address: Option<&str>,
     udt_accounts: Value,
     is_special: bool,
     special_address: Option<Value>,
@@ -165,10 +268,10 @@ pub fn address_attrs(
     lock_script: Value,
 ) -> Value {
     let mut a = pick(m, &["lock_info"]);
-    a.insert(
-        "address_hash".into(),
-        m.get("address_hash").cloned().unwrap_or(Value::Null),
-    );
+    let addr_val = query_address
+        .map(|q| Value::String(q.to_string()))
+        .unwrap_or_else(|| m.get("address_hash").cloned().unwrap_or(Value::Null));
+    a.insert("address_hash".into(), addr_val);
     a.insert("balance".into(), sfield(m, "balance"));
     a.insert(
         "transactions_count".into(),
@@ -185,10 +288,13 @@ pub fn address_attrs(
     }
     a.insert("live_cells_count".into(), sfield(m, "live_cells_count"));
     a.insert("mined_blocks_count".into(), sfield(m, "mined_blocks_count"));
-    a.insert(
-        "average_deposit_time".into(),
-        sfield(m, "average_deposit_time"),
-    );
+    // Rails `object.average_deposit_time.to_s`: nil -> "" (not "0").
+    let avg_dep = match m.get("average_deposit_time") {
+        Some(Value::String(x)) => Value::String(x.clone()),
+        Some(Value::Number(n)) => Value::String(n.to_string()),
+        _ => Value::String(String::new()),
+    };
+    a.insert("average_deposit_time".into(), avg_dep);
     a.insert("udt_accounts".into(), udt_accounts);
     a.insert("lock_script".into(), lock_script);
     let interest: i128 = get_str(m, "interest").parse().unwrap_or(0);
@@ -284,6 +390,9 @@ pub fn enum_name(col: &str, v: &Value) -> Option<Value> {
         },
         "mint_status" => ["minting", "closed", "rebase_start"].get(n as usize),
         "status" => ["live", "dead", "pending", "rejected"].get(n as usize),
+        "tx_status" => ["pending", "proposed", "committed", "rejected"].get(n as usize),
+        "reward_status" => ["pending", "issued"].get(n as usize),
+        "received_tx_fee_status" => ["pending", "calculated"].get(n as usize),
         _ => None,
     }?;
     Some(Value::String((*name).to_string()))

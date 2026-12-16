@@ -25,6 +25,7 @@ pub struct Config {
     pub special_addresses: HashMap<String, String>,
     pub multisig_code_hash: Option<String>,
     pub secp_multisig_cell_type_hash: Option<String>,
+    pub fiber_funding_code_hash: Option<String>,
     pub btc_time_code_hash: Vec<String>,
     pub rgbpp_code_hash: Vec<String>,
 }
@@ -56,6 +57,12 @@ pub fn parse_settings(text: &str, cfg: &mut Config) {
                     }
                     "secp_multisig_cell_type_hash" if !v.is_empty() => {
                         cfg.secp_multisig_cell_type_hash = Some(unquote(v))
+                    }
+                    "fiber_funding_code_hash" if !v.is_empty() => {
+                        let u = unquote(v);
+                        if !u.is_empty() {
+                            cfg.fiber_funding_code_hash = Some(u);
+                        }
                     }
                     "homepage_block_records_count" if !v.is_empty() => {
                         if let Ok(n) = unquote(v).parse::<i64>() {
@@ -174,6 +181,7 @@ impl Default for Config {
             special_addresses: HashMap::new(),
             multisig_code_hash: None,
             secp_multisig_cell_type_hash: None,
+            fiber_funding_code_hash: None,
             btc_time_code_hash: Vec::new(),
             rgbpp_code_hash: Vec::new(),
         };
@@ -217,6 +225,7 @@ mod tests {
             special_addresses: HashMap::new(),
             multisig_code_hash: None,
             secp_multisig_cell_type_hash: None,
+            fiber_funding_code_hash: None,
             btc_time_code_hash: Vec::new(),
             rgbpp_code_hash: Vec::new(),
         }

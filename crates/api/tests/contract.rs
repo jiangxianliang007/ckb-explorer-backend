@@ -135,6 +135,53 @@ async fn v1_blocks_list_and_sort() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(body_text(r).await, "");
 }
+
+#[tokio::test]
+async fn duplicate_slashes_and_etag_304_and_statistics_defaults() {
+    // Duplicate slashes in path should normalize just like Rack/Rails
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1//blocks?page=1&page_size=10"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let etag = r
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("missing weak MD5 ETag")
+        .to_string();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "{etag}");
+
+    // Conditional GET with matching If-None-Match returns 304 Not Modified with empty body
+    let req_304 = Request::builder()
+        .method("GET")
+        .uri("/api/v1/blocks?page=1&page_size=10")
+        .header("content-type", "application/vnd.api+json")
+        .header("accept", "application/vnd.api+json")
+        .header("if-none-match", &etag)
+        .body(Body::empty())
+        .unwrap();
+    let r304 = app().oneshot(req_304).await.unwrap();
+    assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(body_text(r304).await, "");
+
+    // Statistics defaults: flush_cache_info -> [], tip_block_number -> integer
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/statistics/flush_cache_info"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["data"]["attributes"]["flush_cache_info"], serde_json::json!([]));
+
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/statistics/tip_block_number"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert!(v["data"]["attributes"]["tip_block_number"].is_number());
+}
 #[tokio::test]
 async fn v1_validation_errors() {
     let r = app()

@@ -6,18 +6,20 @@ pub mod v1;
 pub mod v2;
 
 use axum::{
-    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
+    body::Body,
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
     middleware::{self, Next},
     response::Response,
     routing::get,
     Router,
 };
+use md5::{Digest as _, Md5};
 use state::AppState;
 use std::time::Instant;
 use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber::EnvFilter;
 
-async fn v1_header_check(req: Request<axum::body::Body>, next: Next) -> Response {
+async fn v1_header_check(req: Request<Body>, next: Next) -> Response {
     let headers: &HeaderMap = req.headers();
     let ct_ok = headers
         .get(header::CONTENT_TYPE)
@@ -36,7 +38,7 @@ async fn v1_header_check(req: Request<axum::body::Body>, next: Next) -> Response
 
 /// Apply Rails-compatible default `Cache-Control` headers when a handler did not
 /// explicitly set one (`max-age=0, private, must-revalidate` for 2xx/304; `no-cache` for 4xx/5xx).
-async fn default_cache_control(req: Request<axum::body::Body>, next: Next) -> Response {
+async fn default_cache_control(req: Request<Body>, next: Next) -> Response {
     let mut resp = next.run(req).await;
     if !resp.headers().contains_key(header::CACHE_CONTROL) {
         let status = resp.status();
@@ -55,8 +57,108 @@ async fn default_cache_control(req: Request<axum::body::Body>, next: Next) -> Re
     resp
 }
 
+fn weak_etag_matches(if_none_match: &str, etag: &str) -> bool {
+    fn normalize(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix("W/")
+            .or_else(|| t.strip_prefix("w/"))
+            .unwrap_or(t)
+    }
+    let target = normalize(etag);
+    if_none_match.split(',').any(|cand| {
+        let c = cand.trim();
+        c == "*" || normalize(c) == target
+    })
+}
+
+/// Rack::ETag + Rack::ConditionalGet equivalent:
+/// - Computes `W/"<md5(body)>"` on GET/HEAD 200 responses that do not already carry an ETag
+///   (matching Rails' `Rack::ETag` byte-for-byte).
+/// - Returns `304 Not Modified` (empty body) when `If-None-Match` matches the response ETag.
+async fn etag_and_conditional_get(req: Request<Body>, next: Next) -> Response {
+    let is_get_or_head = matches!(*req.method(), Method::GET | Method::HEAD);
+    let if_none_match = if is_get_or_head {
+        req.headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
+
+    let resp = next.run(req).await;
+    if !is_get_or_head || resp.status() != StatusCode::OK {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+
+    let etag_val = if let Some(existing) = parts
+        .headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+    {
+        existing.to_string()
+    } else if !bytes.is_empty() {
+        let digest = Md5::digest(&bytes);
+        let tag = format!("W/\"{}\"", hex::encode(digest));
+        if let Ok(hv) = HeaderValue::from_str(&tag) {
+            parts.headers.insert(header::ETAG, hv);
+        }
+        tag
+    } else {
+        String::new()
+    };
+
+    if !etag_val.is_empty() {
+        if let Some(inm) = if_none_match.as_deref() {
+            if weak_etag_matches(inm, &etag_val) {
+                parts.status = StatusCode::NOT_MODIFIED;
+                parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.remove(header::CONTENT_TYPE);
+                return Response::from_parts(parts, Body::empty());
+            }
+        }
+    }
+
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+/// Collapse duplicate slashes in request path (`/api/v1//nets/version` -> `/api/v1/nets/version`)
+/// before Axum route matching, matching Rack/Rails routing behavior.
+fn collapse_duplicate_slashes(mut req: Request<Body>) -> Request<Body> {
+    let uri = req.uri();
+    let path = uri.path();
+    if path.contains("//") {
+        let mut collapsed = String::with_capacity(path.len());
+        let mut prev_slash = false;
+        for ch in path.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    collapsed.push(ch);
+                }
+                prev_slash = true;
+            } else {
+                collapsed.push(ch);
+                prev_slash = false;
+            }
+        }
+        let new_paq = match uri.query() {
+            Some(q) => format!("{collapsed}?{q}"),
+            None => collapsed,
+        };
+        if let Ok(new_uri) = new_paq.parse::<Uri>() {
+            *req.uri_mut() = new_uri;
+        }
+    }
+    req
+}
+
 /// Structured HTTP access log middleware recording method, path, status, and latency_ms.
-async fn access_log(req: Request<axum::body::Body>, next: Next) -> Response {
+async fn access_log(req: Request<Body>, next: Next) -> Response {
     let method = req.method().clone();
     let path = req
         .uri()
@@ -99,7 +201,7 @@ async fn routing_error() -> Response {
     )
 }
 fn static_text(body: &'static str, ct: &str) -> Response {
-    let mut resp = Response::new(axum::body::Body::new(body.to_string()));
+    let mut resp = Response::new(Body::new(body.to_string()));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, ct.parse().unwrap());
     resp
@@ -114,7 +216,7 @@ pub fn build_router(state: AppState) -> Router {
         ])
         .allow_methods(Any)
         .allow_headers(Any);
-    Router::new()
+    let inner = Router::new()
         .route("/", get(homepage))
         .route("/api_doc.html", get(|| async { static_text("<meta http-equiv=\"refresh\" content=\"0; url=https://onnhbgvkmy.apifox.cn/\">\n", "text/html; charset=utf-8") }))
         .route("/robots.txt", get(|| async { static_text("# See http://www.robotstxt.org/robotstxt.html for documentation on how to use the robots.txt file\n", "text/plain; charset=utf-8") }))
@@ -122,10 +224,17 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/v1", v1::v1_router().layer(middleware::from_fn(v1_header_check)).merge(v1::v1_skip_router()))
         .nest("/api/v2", v2::v2_router())
         .fallback(routing_error)
+        .layer(middleware::from_fn(etag_and_conditional_get))
         .layer(middleware::from_fn(default_cache_control))
         .layer(middleware::from_fn(access_log))
         .layer(cors)
-        .with_state(state)
+        .with_state(state);
+
+    // Normalize duplicate slashes before Axum route matching.
+    let normalized = tower::ServiceBuilder::new()
+        .map_request(collapse_duplicate_slashes)
+        .service(inner);
+    Router::new().fallback_service(normalized)
 }
 
 /// Redact credentials from a connection URL for safe startup logging.

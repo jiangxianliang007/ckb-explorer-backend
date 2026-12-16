@@ -52,10 +52,12 @@ async fn external_clients_via_mock_servers() {
         )
         .mount(&das_server)
         .await;
-    // Crafted DAS address: full-format payload, args = [0x05] ++ manager(20) ++ owner(20); manager = last 20 bytes
+    // Crafted DAS address: CKB2021 full-format payload [0x00][code_hash 32][hash_type 1][args],
+    // args = [0x05] ++ manager(20) ++ owner(20); manager = last 20 bytes
     let das_addr = {
-        let mut payload: Vec<u8> = vec![0x00, 0x02];
+        let mut payload: Vec<u8> = vec![0x00];
         payload.extend_from_slice(&[0x11u8; 32]);
+        payload.push(0x01);
         payload.push(0x05);
         payload.extend_from_slice(&[0x22u8; 20]);
         payload.extend_from_slice(&[0x33u8; 20]);

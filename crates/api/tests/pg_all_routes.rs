@@ -550,10 +550,22 @@ async fn all_routes_against_seeded_pg() {
                 body2 = String::from_utf8_lossy(&bytes)
             ));
         }
-        if v["data"]["attributes"]["display_outputs"][0]["tx_hash"] != serde_json::json!(TX_HASH) {
+        if v["data"]["attributes"]["display_outputs"][0]["generated_tx_hash"]
+            != serde_json::json!(TX_HASH)
+        {
             failures
                 .borrow_mut()
-                .push("tx display_outputs tx_hash mismatch".into());
+                .push("tx display_outputs generated_tx_hash mismatch".into());
+        }
+        if v["data"]["attributes"]["tx_status"] != serde_json::json!("committed") {
+            failures
+                .borrow_mut()
+                .push("tx tx_status enum mismatch".into());
+        }
+        if !v["data"]["attributes"]["cell_deps"][0]["out_point"]["index"].is_number() {
+            failures
+                .borrow_mut()
+                .push("tx cell_deps out_point.index not integer".into());
         }
         if v["data"]["attributes"]["cell_deps"][0]["out_point"]["tx_hash"]
             != serde_json::json!(TX_HASH)

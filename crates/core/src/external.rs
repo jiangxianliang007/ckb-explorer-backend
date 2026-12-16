@@ -420,83 +420,93 @@ pub fn bech32_encode(hrp: &str, payload: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// Build a full-format CKB address for the secp256k1-blake160 sighash-all lock.
+/// Build a full-format CKB2021 address for the secp256k1-blake160 sighash-all lock.
 pub fn blake160_lock_address(pubkey_compressed: &[u8], mainnet: bool) -> Option<String> {
-    // SECP256K1_BLAKE160_SIGHASH_ALL type code hash (well-known system code hash)
+    // SECP256K1_BLAKE160_SIGHASH_ALL type code hash
     let code_hash: [u8; 32] =
-        hex::decode("5c5065c12562c6f04a50131e9f5a1a282899b97a1d5a4a33a107b7a3746d0e4b")
+        hex::decode("9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8")
             .ok()?
             .try_into()
             .ok()?;
     let args = CkbSignatureVerifier::pubkey_blake160(pubkey_compressed);
-    let mut payload: Vec<u8> = vec![0x00, 0x02]; // full format, hash_type=type
+    // CKB2021 full format: [0x00][code_hash 32 bytes][hash_type 1 byte (0x01=type)][args]
+    let mut payload: Vec<u8> = vec![0x00];
     payload.extend_from_slice(&code_hash);
+    payload.push(0x01);
     payload.extend_from_slice(&args);
     bech32_encode(if mainnet { "ckb" } else { "ckt" }, &payload)
 }
 
-pub fn payload_script(payload: &[u8]) -> Option<(Vec<u8>, u8, Vec<u8>)> {
-    if payload.first() == Some(&0) {
-        if payload.len() < 34 {
-            return None;
+/// Decode a CKB address payload into `(code_hash, hash_type_byte, args)`.
+/// Supports:
+/// - CKB2021 full format (`0x00`): `[0x00][code_hash 32][hash_type 1][args...]`
+/// - CKB2019 short format (`0x01`): `[0x01][code_hash_index 1][args...]`
+/// - CKB2019 full data format (`0x02`): `[0x02][code_hash 32][args...]` (`hash_type = 0x00`)
+/// - CKB2019 full type format (`0x04`): `[0x04][code_hash 32][args...]` (`hash_type = 0x01`)
+pub fn payload_script_for_hrp(hrp: &str, payload: &[u8]) -> Option<(Vec<u8>, u8, Vec<u8>)> {
+    match payload.first()? {
+        0x00 => {
+            if payload.len() < 34 {
+                return None;
+            }
+            Some((payload[1..33].to_vec(), payload[33], payload[34..].to_vec()))
         }
-        Some((payload[2..34].to_vec(), payload[1], payload[34..].to_vec()))
-    } else if payload.first() == Some(&1) {
-        if payload.len() < 2 {
-            return None;
+        0x01 => {
+            if payload.len() < 2 {
+                return None;
+            }
+            let ch_hex = match payload[1] {
+                0x00 => "9bd7e06f3ecf4be0f2fcd2188b23f1b9fcc88e5d4b65a8637b17723bbda3cce8",
+                0x01 => "5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8",
+                0x02 => {
+                    if hrp == "ckb" {
+                        "d369597ff47f29fbc0d47d2e3775370d1250b85140c670e4718af5429340a953"
+                    } else {
+                        "3419a1c09eb2567f6552ee7a8ecffd64155cffe0f1796e6e61ec088d740c1356"
+                    }
+                }
+                _ => return None,
+            };
+            let ch = hex::decode(ch_hex).ok()?;
+            Some((ch, 0x01u8, payload[2..].to_vec()))
         }
-        let ch: [u8; 32] = match payload[1] {
-            1 => hex::decode("5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8")
-                .ok()?
-                .try_into()
-                .ok()?,
-            _ => hex::decode("5c5065c12562c6f04a50131e9f5a1a282899b97a1d5a4a33a107b7a3746d0e4b")
-                .ok()?
-                .try_into()
-                .ok()?,
-        };
-        Some((ch.to_vec(), 2u8, payload[2..].to_vec()))
-    } else {
-        None
+        0x02 => {
+            if payload.len() < 33 {
+                return None;
+            }
+            Some((payload[1..33].to_vec(), 0x00u8, payload[33..].to_vec()))
+        }
+        0x04 => {
+            if payload.len() < 33 {
+                return None;
+            }
+            Some((payload[1..33].to_vec(), 0x01u8, payload[33..].to_vec()))
+        }
+        _ => None,
     }
 }
-pub fn script_args_from_address(address: &str) -> Option<Vec<u8>> {
-    let payload = bech32_decode(address)?;
-    payload_script(&payload).map(|(_, _, args)| args)
+
+pub fn payload_script(payload: &[u8]) -> Option<(Vec<u8>, u8, Vec<u8>)> {
+    payload_script_for_hrp("ckb", payload)
 }
 
-/// Legacy `address_to_lock_hash`: 0x lock hashes pass through; bech32 addresses are
-/// decoded (full/short formats) to their lock script, whose mol-encoded blake2b hash is returned.
+pub fn script_args_from_address(address: &str) -> Option<Vec<u8>> {
+    let hrp = address.split('1').next().unwrap_or("ckb");
+    let payload = bech32_decode(address)?;
+    payload_script_for_hrp(hrp, &payload).map(|(_, _, args)| args)
+}
+
+/// Legacy `address_to_lock_hash`: 0x lock hashes pass through; bech32/bech32m CKB addresses
+/// (CKB2019 short/full and CKB2021 full) are decoded to their lock script and mol-hashed.
 pub fn address_to_lock_hash(address: &str) -> String {
     if address.starts_with("0x") {
         return address.to_string();
     }
+    let hrp = address.split('1').next().unwrap_or("ckb");
     let Some(payload) = bech32_decode(address) else {
         return address.to_string();
     };
-    let (code_hash, hash_type_byte, args): (Vec<u8>, u8, Vec<u8>) = if payload.first() == Some(&0) {
-        // full: [0x00][hash_type][code_hash 32][args]
-        if payload.len() < 34 {
-            return address.to_string();
-        }
-        (payload[2..34].to_vec(), payload[1], payload[34..].to_vec())
-    } else if payload.first() == Some(&1) {
-        // short: [0x01][code_hash_index][args]
-        if payload.len() < 2 {
-            return address.to_string();
-        }
-        let ch: [u8; 32] = match payload[1] {
-            1 => hex::decode("5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8")
-                .unwrap_or_default()
-                .try_into()
-                .unwrap_or([0u8; 32]),
-            _ => hex::decode("5c5065c12562c6f04a50131e9f5a1a282899b97a1d5a4a33a107b7a3746d0e4b")
-                .unwrap_or_default()
-                .try_into()
-                .unwrap_or([0u8; 32]),
-        };
-        (ch.to_vec(), 2u8, payload[2..].to_vec())
-    } else {
+    let Some((code_hash, hash_type_byte, args)) = payload_script_for_hrp(hrp, &payload) else {
         return address.to_string();
     };
     // mol encode Script(code_hash, hash_type, args: Bytes)
@@ -572,5 +582,25 @@ mod tests {
         };
         let other_addr = blake160_lock_address(&other_pk, false).unwrap();
         assert!(!rt.block_on(verifier.verify(&other_addr, &msg_hex, &sig_hex)));
+    }
+
+    #[test]
+    fn ckb2021_and_ckb2019_short_addresses_share_lock_hash() {
+        // Real mainnet CKB2021 full address from OpenObserve logs (args = 0x1fc50a78c2060c531f582009a796c2c05a58a3dd)
+        let full = "ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqglc5983ssxp3f37kpqpxnedskqtfv28hgugee0h";
+        let args = script_args_from_address(full).expect("decode args");
+        assert_eq!(
+            hex::encode(&args),
+            "1fc50a78c2060c531f582009a796c2c05a58a3dd"
+        );
+        // Construct matching CKB2019 short address: [0x01, 0x00] ++ args
+        let mut short_payload = vec![0x01u8, 0x00u8];
+        short_payload.extend_from_slice(&args);
+        let short = bech32_encode("ckb", &short_payload).expect("short addr");
+        assert!(short.starts_with("ckb1qyq"), "{short}");
+        let lh_full = address_to_lock_hash(full);
+        let lh_short = address_to_lock_hash(&short);
+        assert!(lh_full.starts_with("0x") && lh_full.len() == 66, "{lh_full}");
+        assert_eq!(lh_full, lh_short);
     }
 }

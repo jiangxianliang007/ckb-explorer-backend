@@ -32,6 +32,7 @@ hex = "0.4"
 k256 = { version = "0.14", features = ["ecdsa"] }
 blake2b_simd = "1"
 sha2 = "0.10"
+md-5 = "0.10"
 rand_core = "0.9"
 
 [package]
