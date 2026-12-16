@@ -246,6 +246,43 @@ pub(crate) async fn find_address(s: &AppState, key: &str) -> Result<Map<String, 
         .next()
         .ok_or_else(addr_err)
 }
+const MEGA_ADDRESS_TX_THRESHOLD: i64 = 100_000;
+
+/// Fast address transaction count shared by `/api/v1/addresses/:id` and
+/// `/api/v1/address_transactions/:id`:
+/// - For mega-addresses (`addresses.ckb_transactions_count >= 100_000`), returns the
+///   worker-maintained counter directly (0ms, no RDS scan on millions of `account_books` rows).
+/// - Otherwise uses Index-Only Scan (`WHERE address_id = $1`, matching Rails
+///   `Address#current_ckb_transactions_count`) cached 15s in Redis, falling back to the
+///   stored counter on DB error/timeout instead of `0`.
+async fn count_address_txs(s: &AppState, addr: &Map<String, Value>) -> i64 {
+    let aid: i64 = get_str(addr, "id").parse().unwrap_or(-1);
+    let stored = get_i64(addr, "ckb_transactions_count");
+    if aid < 0 || stored >= MEGA_ADDRESS_TX_THRESHOLD {
+        return stored;
+    }
+    let updated_ts = epoch_secs(addr, "updated_at");
+    let cache_key = format!("address_tx_count:{aid}:{updated_ts}");
+    if let Some(cached) = s.cache_get(&cache_key).await {
+        if let Ok(c) = cached.parse::<i64>() {
+            return c;
+        }
+    }
+    match count_bound_opt(
+        s,
+        "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
+        &[int(aid)],
+    )
+    .await
+    {
+        Some(c) => {
+            s.cache_put(&cache_key, &c.to_string(), 15).await;
+            c
+        }
+        None => stored,
+    }
+}
+
 async fn address_txs(
     s: &AppState,
     addr: &Map<String, Value>,
@@ -254,30 +291,16 @@ async fn address_txs(
     sort_dir: &str,
 ) -> (Vec<Map<String, Value>>, i64) {
     let aid: i64 = get_str(addr, "id").parse().unwrap_or(-1);
-    let updated_ts = epoch_secs(addr, "updated_at");
-    let cache_key = format!("address_tx_committed_count:{aid}:{updated_ts}");
-    let total = if let Some(cached) = s.cache_get(&cache_key).await {
-        cached.parse::<i64>().unwrap_or(0)
-    } else {
-        let c = count_bound(
-            s,
-            "SELECT count(*) AS c FROM account_books WHERE address_id = $1 AND block_number IS NOT NULL",
-            &[int(aid)],
-        )
-        .await;
-        s.cache_put(&cache_key, &c.to_string(), 15).await;
-        c
-    };
-    let rows = all_bound(
-        s,
-        &format!(
-            "SELECT t.*, ab.income AS ab_income FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 AND ab.block_number IS NOT NULL ORDER BY ab.ckb_transaction_id {sort_dir} LIMIT {} OFFSET {}",
-            per,
-            (page - 1).max(0) * per
-        ),
-        &[int(aid)],
-    )
-    .await;
+    let list_sql = format!(
+        "SELECT t.*, ab.income AS ab_income FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 AND ab.block_number IS NOT NULL ORDER BY ab.ckb_transaction_id {sort_dir} LIMIT {} OFFSET {}",
+        per,
+        (page - 1).max(0) * per
+    );
+    let p = [int(aid)];
+    let (rows, total) = tokio::join!(
+        all_bound(s, &list_sql, &p),
+        count_address_txs(s, addr),
+    );
     (rows, total)
 }
 fn meta_v1_with_limit(page: i64, per: i64, total: i64, max_limit: i64) -> Value {
@@ -767,17 +790,49 @@ async fn fetch_cell_enrichment(
     if !want_nrc_721_token_ths.is_empty() {
         let rows = all_bound(
             s,
-            "SELECT u.type_hash, nfc.symbol AS factory_symbol, ua.nft_token_id, ua.decimal AS ua_decimal, fts.script_hash AS coll_type_hash \
+            "SELECT u.type_hash, nfc.symbol AS factory_symbol, nfc.code_hash AS nfc_code_hash, nfc.hash_type AS nfc_hash_type, nfc.args AS nfc_args, ua.nft_token_id, ua.decimal AS ua_decimal \
              FROM udts u \
              LEFT JOIN nrc_factory_cells nfc ON nfc.id = u.nrc_factory_cell_id \
              LEFT JOIN LATERAL (SELECT nft_token_id, decimal FROM udt_accounts WHERE udt_id = u.id LIMIT 1) ua ON true \
-             LEFT JOIN LATERAL (SELECT script_hash FROM type_scripts WHERE code_hash = nfc.code_hash AND hash_type = nfc.hash_type AND args = nfc.args LIMIT 1) fts ON nfc.id IS NOT NULL \
              WHERE u.type_hash = ANY($1)",
             &[text_list(&want_nrc_721_token_ths)],
         )
         .await;
+        // `nrc_factory_cells.code_hash` stores ASCII "0x..." bytes while `type_scripts.code_hash`
+        // uses `:ckb_hash` (32 raw bytes), so look up factory type_scripts via `hash_bytea_variants`.
+        let mut factory_script_hashes: std::collections::HashMap<(String, String, String), Value> =
+            std::collections::HashMap::new();
+        for r in &rows {
+            let ch = get_str(r, "nfc_code_hash");
+            let ht = get_str(r, "nfc_hash_type");
+            let args = get_str(r, "nfc_args");
+            if ch.is_empty() {
+                continue;
+            }
+            let key = (ch.clone(), ht.clone(), args.clone());
+            if factory_script_hashes.contains_key(&key) {
+                continue;
+            }
+            let sh = one_bound(
+                s,
+                "SELECT script_hash FROM type_scripts WHERE code_hash = ANY($1) AND hash_type = $2 AND args = $3 LIMIT 1",
+                &[bytes_list(hash_bytea_variants(&ch)), txt(&ht), txt(&args)],
+            )
+            .await
+            .and_then(|x| x.get("script_hash").cloned())
+            .unwrap_or(Value::Null);
+            factory_script_hashes.insert(key, sh);
+        }
         for r in rows {
             let th = get_str(&r, "type_hash");
+            let coll_th = factory_script_hashes
+                .get(&(
+                    get_str(&r, "nfc_code_hash"),
+                    get_str(&r, "nfc_hash_type"),
+                    get_str(&r, "nfc_args"),
+                ))
+                .cloned()
+                .unwrap_or(Value::Null);
             let info = hash_value_to_s(serde_json::json!({
                 "symbol": r.get("factory_symbol").cloned().unwrap_or(Value::Null),
                 "amount": r.get("nft_token_id").cloned().unwrap_or(Value::Null),
@@ -785,7 +840,7 @@ async fn fetch_cell_enrichment(
                 "type_hash": th,
                 "published": true,
                 "collection": {
-                    "type_hash": r.get("coll_type_hash").cloned().unwrap_or(Value::Null),
+                    "type_hash": coll_th,
                 },
             }));
             nrc_721_tokens.insert(th, info);
@@ -2164,7 +2219,7 @@ pub(crate) async fn address_extras(
             let factory = if fid >= 0 {
                 one_bound(
                     s,
-                    "SELECT nfc.symbol, nfc.base_token_uri, cts.script_hash AS coll_type_hash FROM nrc_factory_cells nfc LEFT JOIN token_collections tc ON tc.cell_id = nfc.id LEFT JOIN type_scripts cts ON cts.id = tc.type_script_id WHERE nfc.id = $1 LIMIT 1",
+                    "SELECT symbol, base_token_uri, code_hash, hash_type, args FROM nrc_factory_cells WHERE id = $1 LIMIT 1",
                     &[int(fid)],
                 )
                 .await
@@ -2178,11 +2233,27 @@ pub(crate) async fn address_extras(
                 .cloned()
                 .or_else(|| r.get("u_symbol").cloned())
                 .unwrap_or(Value::Null);
-            let coll_th = factory
-                .as_ref()
-                .and_then(|f| f.get("coll_type_hash"))
-                .cloned()
-                .unwrap_or(Value::Null);
+            let coll_th = if let Some(f) = factory.as_ref() {
+                let ch = get_str(f, "code_hash");
+                if !ch.is_empty() {
+                    one_bound(
+                        s,
+                        "SELECT script_hash FROM type_scripts WHERE code_hash = ANY($1) AND hash_type = $2 AND args = $3 LIMIT 1",
+                        &[
+                            bytes_list(hash_bytea_variants(&ch)),
+                            txt(&get_str(f, "hash_type")),
+                            txt(&get_str(f, "args")),
+                        ],
+                    )
+                    .await
+                    .and_then(|x| x.get("script_hash").cloned())
+                    .unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::Null
+            };
             let base_uri = factory
                 .as_ref()
                 .map(|f| get_str(f, "base_token_uri"))
@@ -2456,48 +2527,39 @@ async fn enrich_address_live_stats(s: &AppState, r: &Map<String, Value>) -> Map<
     }
     let updated_ts = epoch_secs(r, "updated_at");
     let cell_key = format!("address_live_cell_stats:{aid}:{updated_ts}");
-    let tx_key = format!("address_tx_count:{aid}:{updated_ts}");
 
-    let (live_cached, tx_cached) = tokio::join!(s.cache_get(&cell_key), s.cache_get(&tx_key));
-
-    let (live_cnt, balance, occupied) = if let Some(raw) = live_cached {
-        serde_json::from_str::<(i64, String, String)>(&raw).unwrap_or((0, "0".into(), "0".into()))
-    } else if let Some(row) = one_bound(
-        s,
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(capacity), 0)::bigint::text AS bal, COALESCE(SUM(CASE WHEN type_hash IS NOT NULL OR data_hash IS NOT NULL THEN capacity ELSE 0 END), 0)::bigint::text AS occ FROM cell_outputs_live WHERE address_id = $1",
-        &[int(aid)],
-    )
-    .await
-    {
-        let vals = (
-            i64_or_zero(&row, "cnt"),
-            get_str(&row, "bal"),
-            get_str(&row, "occ"),
-        );
-        if let Ok(ser) = serde_json::to_string(&vals) {
-            s.cache_put(&cell_key, &ser, 10).await;
-        }
-        vals
-    } else {
-        (
-            i64_or_zero(r, "live_cells_count"),
-            get_str(r, "balance"),
-            get_str(r, "balance_occupied"),
-        )
-    };
-
-    let tx_cnt = if let Some(raw) = tx_cached {
-        raw.parse::<i64>().unwrap_or(0)
-    } else {
-        let c = count_bound(
-            s,
-            "SELECT count(*) AS c FROM account_books WHERE address_id = $1",
-            &[int(aid)],
-        )
-        .await;
-        s.cache_put(&tx_key, &c.to_string(), 15).await;
-        c
-    };
+    let (live_stats, tx_cnt) = tokio::join!(
+        async {
+            if let Some(raw) = s.cache_get(&cell_key).await {
+                serde_json::from_str::<(i64, String, String)>(&raw)
+                    .unwrap_or((0, "0".into(), "0".into()))
+            } else if let Some(row) = one_bound(
+                s,
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(capacity), 0)::bigint::text AS bal, COALESCE(SUM(CASE WHEN type_hash IS NOT NULL OR data_hash IS NOT NULL THEN capacity ELSE 0 END), 0)::bigint::text AS occ FROM cell_outputs_live WHERE address_id = $1",
+                &[int(aid)],
+            )
+            .await
+            {
+                let vals = (
+                    i64_or_zero(&row, "cnt"),
+                    get_str(&row, "bal"),
+                    get_str(&row, "occ"),
+                );
+                if let Ok(ser) = serde_json::to_string(&vals) {
+                    s.cache_put(&cell_key, &ser, 10).await;
+                }
+                vals
+            } else {
+                (
+                    i64_or_zero(r, "live_cells_count"),
+                    get_str(r, "balance"),
+                    get_str(r, "balance_occupied"),
+                )
+            }
+        },
+        count_address_txs(s, r),
+    );
+    let (live_cnt, balance, occupied) = live_stats;
 
     out.insert("live_cells_count".into(), Value::String(live_cnt.to_string()));
     out.insert("balance".into(), Value::String(balance));
@@ -3689,7 +3751,7 @@ async fn contract_show(State(s): State<AppState>, Path(id): Path<String>) -> Res
         ),
         one_sql(
             &s,
-            "SELECT epoch, block_index_in_epoch, length FROM blocks ORDER BY number DESC LIMIT 1",
+            "SELECT epoch, (number - start_number) AS block_index_in_epoch, length FROM blocks ORDER BY number DESC LIMIT 1",
         ),
     );
     let dc = dc_opt.unwrap_or_default();
@@ -3755,13 +3817,11 @@ async fn contract_txs(
         );
     }
     const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=5";
-    let mut conds = vec![
-        "t.tags @> ARRAY['dao']::varchar[]".to_string(),
-        "t.tx_status = 2".to_string(),
-    ];
+    let mut conds = vec!["t.tags @> ARRAY['dao']::varchar[]".to_string()];
     let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
     let mut extra_join = String::new();
     let mut idx = 1usize;
+    let mut has_filter = false;
     if let Some(txh) = q.get("tx_hash").filter(|v| !v.is_empty()) {
         if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
             return e(
@@ -3771,6 +3831,7 @@ async fn contract_txs(
                 422,
             );
         }
+        has_filter = true;
         conds.push(format!("t.tx_hash = ANY(${idx})"));
         params.push(bytes_list(hash_bytea_variants(txh)));
         idx += 1;
@@ -3780,6 +3841,7 @@ async fn contract_txs(
             Ok(a) => a,
             Err(r) => return r,
         };
+        has_filter = true;
         let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
         extra_join = " JOIN account_books ab ON ab.ckb_transaction_id = t.id".to_string();
         conds.push(format!("ab.address_id = ${idx}"));
@@ -3788,13 +3850,27 @@ async fn contract_txs(
     let where_sql = conds.join(" AND ");
     let offset = (page - 1).max(0) * per;
     let list_sql = format!(
-        "SELECT t.* FROM ckb_transactions t{extra_join} WHERE {where_sql} ORDER BY t.block_timestamp DESC NULLS LAST, t.id DESC LIMIT {per} OFFSET {offset}"
+        "SELECT t.* FROM ckb_transactions_committed t{extra_join} WHERE {where_sql} ORDER BY t.block_timestamp DESC NULLS LAST, t.id DESC LIMIT {per} OFFSET {offset}"
     );
-    let cnt_sql = format!("SELECT count(*) AS c FROM ckb_transactions t{extra_join} WHERE {where_sql}");
-    let (rows, total) = tokio::join!(
-        all_bound(&s, &list_sql, &params),
-        count_bound(&s, &cnt_sql, &params),
+    let cnt_sql = format!(
+        "SELECT count(*) AS c FROM ckb_transactions_committed t{extra_join} WHERE {where_sql}"
     );
+    let (rows, total) = tokio::join!(all_bound(&s, &list_sql, &params), async {
+        if !has_filter {
+            const CACHE_KEY: &str = "dao_contract_txs_count";
+            if let Some(cached) = s.cache_get(CACHE_KEY).await {
+                if let Ok(c) = cached.parse::<i64>() {
+                    return c;
+                }
+            }
+            if let Some(c) = count_bound_opt(&s, &cnt_sql, &params).await {
+                s.cache_put(CACHE_KEY, &c.to_string(), 60).await;
+                return c;
+            }
+            return 0;
+        }
+        count_bound(&s, &cnt_sql, &params).await
+    });
     with_cache_control(txs_json(&s, rows, page, per, total).await, CC)
 }
 async fn dao_contract_txs(
@@ -4576,9 +4652,13 @@ fn shannons_to_ckb_str(shannons: i128) -> String {
     }
 }
 
-async fn compute_market_data(s: &AppState) -> Option<(String, String)> {
+async fn compute_market_data(s: &AppState, need_total_supply: bool) -> Option<(String, String)> {
     const BURN_QUOTA: i128 = 840_000_000_000_000_000;
     const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
+    const DAO_TYPE_HASH: &str =
+        "0x82d76d1b75fe2fd9a27dfbaa65a039221a380d76c926f378d3f81cf3e7e13f2e";
+    const DAO_CODE_HASH: &str =
+        "0x516be0333273bbe12a723f3be583c524f0b6089326f89c49fc61e24d1f56be21";
 
     let tip = one_sql(
         s,
@@ -4595,36 +4675,103 @@ async fn compute_market_data(s: &AppState) -> Option<(String, String)> {
         0
     };
 
-    // Unmade DAO interests (cached 1 day in Redis matching Rails `MarketData#unmade_dao_interests`)
-    let cache_key = "rust:market_data:unmade_dao_interests";
-    let unmade: i128 = if let Some(cached) = s.cache_get(cache_key).await {
-        cached.parse::<i128>().unwrap_or(0)
+    // Unmade DAO interests (cached 1 day in Redis matching Rails `MarketData#unmade_dao_interests`).
+    // Skipped completely for `/api/v1/market_data/circulating_supply`.
+    let unmade: i128 = if !need_total_supply {
+        0
     } else {
-        let rows = all_bound(
-            s,
-            "SELECT co.capacity, co.occupied_capacity, COALESCE(co.dao, b.dao) AS dep_dao \
-             FROM dao_events de \
-             JOIN cell_outputs_live co ON co.ckb_transaction_id = de.ckb_transaction_id AND co.cell_index = de.cell_index \
-             LEFT JOIN blocks b ON b.id = co.block_id \
-             WHERE de.status = 1 AND de.event_type = 0 AND de.consumed_transaction_id IS NULL AND de.block_timestamp <= $1",
-            &[int(tip_ts)],
-        )
-        .await;
-        let mut total_interest: i128 = 0;
-        for r in &rows {
-            if let Some((_, dep_ar_i, _, _)) = parse_dao_fields(&get_str(r, "dep_dao")) {
-                if dep_ar_i > 0 {
-                    let cap = get_str(r, "capacity").parse::<i128>().unwrap_or(0);
-                    let occ = get_str(r, "occupied_capacity").parse::<i128>().unwrap_or(0);
-                    let gen_cap = (cap - occ).max(0);
-                    let interest = gen_cap * (tip_ar_i as i128) / (dep_ar_i as i128) - gen_cap;
-                    total_interest += interest;
+        let cache_key = "rust:market_data:unmade_dao_interests";
+        if let Some(cached) = s.cache_get(cache_key).await {
+            cached.parse::<i128>().unwrap_or(0)
+        } else {
+            // Use `cell_outputs_live_type_script_id_idx` via the Nervos DAO `type_scripts` ID(s)
+            // to read only live deposit cells without joining `dao_events` or `blocks`.
+            let mut dao_hashes = hash_bytea_variants(DAO_TYPE_HASH);
+            dao_hashes.extend(hash_bytea_variants(DAO_CODE_HASH));
+            let dao_ts_ids: Vec<String> = all_bound(
+                s,
+                "SELECT id FROM type_scripts WHERE code_hash = ANY($1) AND hash_type = 'type'",
+                &[bytes_list(dao_hashes)],
+            )
+            .await
+            .into_iter()
+            .map(|r| get_str(&r, "id"))
+            .filter(|id| !id.is_empty())
+            .collect();
+
+            let rows = if !dao_ts_ids.is_empty() {
+                all_bound(
+                    s,
+                    "SELECT co.capacity, co.occupied_capacity, co.dao, co.block_id \
+                     FROM cell_outputs_live co \
+                     WHERE co.type_script_id = ANY($1) AND co.cell_type = 1 AND co.block_timestamp <= $2",
+                    &[int_list(&dao_ts_ids), int(tip_ts)],
+                )
+                .await
+            } else {
+                all_bound(
+                    s,
+                    "SELECT co.capacity, co.occupied_capacity, co.dao, co.block_id \
+                     FROM dao_events de \
+                     JOIN cell_outputs_live co ON co.ckb_transaction_id = de.ckb_transaction_id AND co.cell_index = de.cell_index \
+                     WHERE de.status = 1 AND de.event_type = 0 AND de.consumed_transaction_id IS NULL AND de.block_timestamp <= $1",
+                    &[int(tip_ts)],
+                )
+                .await
+            };
+
+            // Only fetch `blocks.dao` for the rare deposit rows whose `co.dao` is NULL/empty.
+            let mut missing_bids: Vec<String> = rows
+                .iter()
+                .filter(|r| get_str(r, "dao").is_empty())
+                .map(|r| get_str(r, "block_id"))
+                .filter(|id| !id.is_empty())
+                .collect();
+            missing_bids.sort();
+            missing_bids.dedup();
+            let block_daos: std::collections::HashMap<String, String> = if missing_bids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT id, dao FROM blocks WHERE id = ANY($1)",
+                    &[int_list(&missing_bids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "id"), get_str(&r, "dao")))
+                .collect()
+            };
+
+            let mut total_interest: i128 = 0;
+            for r in &rows {
+                let dep_dao = {
+                    let d = get_str(r, "dao");
+                    if d.is_empty() {
+                        block_daos
+                            .get(&get_str(r, "block_id"))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        d
+                    }
+                };
+                if let Some((_, dep_ar_i, _, _)) = parse_dao_fields(&dep_dao) {
+                    if dep_ar_i > 0 {
+                        let cap = get_str(r, "capacity").parse::<i128>().unwrap_or(0);
+                        let occ = get_str(r, "occupied_capacity").parse::<i128>().unwrap_or(0);
+                        let gen_cap = (cap - occ).max(0);
+                        let interest = gen_cap * (tip_ar_i as i128) / (dep_ar_i as i128) - gen_cap;
+                        total_interest += interest;
+                    }
                 }
             }
+            if !rows.is_empty() {
+                s.cache_put(cache_key, &total_interest.to_string(), 86400)
+                    .await;
+            }
+            total_interest
         }
-        s.cache_put(cache_key, &total_interest.to_string(), 86400)
-            .await;
-        total_interest
     };
 
     let c_i = c_i as i128;
@@ -4638,7 +4785,7 @@ async fn compute_market_data(s: &AppState) -> Option<(String, String)> {
 }
 
 async fn market_index(State(s): State<AppState>) -> Response {
-    let v = if let Some((total_supply, circulating_supply)) = compute_market_data(&s).await {
+    let v = if let Some((total_supply, circulating_supply)) = compute_market_data(&s, true).await {
         serde_json::json!({
             "total_supply": total_supply,
             "circulating_supply": circulating_supply,
@@ -4660,8 +4807,11 @@ async fn market_show(State(s): State<AppState>, Path(id): Path<String>) -> Respo
     if !["total_supply", "circulating_supply"].contains(&id.as_str()) {
         return with_cache_control((axum::http::StatusCode::NO_CONTENT).into_response(), CC);
     }
-    let v = if let Some((total_supply, circulating_supply)) = compute_market_data(&s).await {
-        if id == "total_supply" {
+    let need_total_supply = id == "total_supply";
+    let v = if let Some((total_supply, circulating_supply)) =
+        compute_market_data(&s, need_total_supply).await
+    {
+        if need_total_supply {
             Value::String(total_supply)
         } else {
             Value::String(circulating_supply)

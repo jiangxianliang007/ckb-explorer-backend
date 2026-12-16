@@ -1125,8 +1125,22 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
         },
     );
 
-    let mut per_addr: std::collections::BTreeMap<String, Vec<Value>> =
-        std::collections::BTreeMap::new();
+    // Preserve Rails `CellDataComparator#combine_transfers` insertion order:
+    // normal cells (inputs then outputs) merged with UDT cells (inputs then outputs).
+    let mut addr_order: Vec<String> = Vec::new();
+    let mut per_addr: std::collections::HashMap<String, Vec<Value>> =
+        std::collections::HashMap::new();
+    let push_transfer = |addr_order: &mut Vec<String>,
+                         per_addr: &mut std::collections::HashMap<String, Vec<Value>>,
+                         aid: String,
+                         val: Value| {
+        if !per_addr.contains_key(&aid) {
+            addr_order.push(aid.clone());
+        }
+        per_addr.entry(aid).or_default().push(val);
+    };
+
+    let mut norm_keys: Vec<String> = Vec::new();
     let mut norm_in: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     let mut norm_out: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for c in &in_cells {
@@ -1134,7 +1148,11 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| "normal".into());
         if ct == "normal" {
-            *norm_in.entry(get_str(c, "address_id")).or_default() += decimal_to_f64(c, "capacity");
+            let k = get_str(c, "address_id");
+            if !norm_in.contains_key(&k) {
+                norm_keys.push(k.clone());
+            }
+            *norm_in.entry(k).or_default() += decimal_to_f64(c, "capacity");
         }
     }
     for c in &out_cells {
@@ -1142,63 +1160,94 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| "normal".into());
         if ct == "normal" {
-            *norm_out.entry(get_str(c, "address_id")).or_default() += decimal_to_f64(c, "capacity");
+            let k = get_str(c, "address_id");
+            if !norm_in.contains_key(&k) && !norm_out.contains_key(&k) {
+                norm_keys.push(k.clone());
+            }
+            *norm_out.entry(k).or_default() += decimal_to_f64(c, "capacity");
         }
     }
-    let norm_keys: std::collections::BTreeSet<String> =
-        norm_in.keys().chain(norm_out.keys()).cloned().collect();
     for k in norm_keys {
         let diff = norm_out.get(&k).copied().unwrap_or(0.0) - norm_in.get(&k).copied().unwrap_or(0.0);
-        per_addr.entry(k).or_default().push(serde_json::json!({
-            "capacity": format_rails_float_str(diff),
-            "cell_type": "normal",
-        }));
+        push_transfer(
+            &mut addr_order,
+            &mut per_addr,
+            k,
+            serde_json::json!({
+                "capacity": format_rails_float_str(diff),
+                "cell_type": "normal",
+            }),
+        );
     }
+
+    let mut udt_keys: Vec<(String, String, String)> = Vec::new();
     let mut udt_in: std::collections::HashMap<(String, String, String), (f64, f64)> =
         std::collections::HashMap::new();
     let mut udt_out: std::collections::HashMap<(String, String, String), (f64, f64)> =
         std::collections::HashMap::new();
-    for (cells, map) in [(&in_cells, &mut udt_in), (&out_cells, &mut udt_out)] {
-        for c in cells {
-            let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default();
-            if matches!(
-                ct.as_str(),
-                "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
-            ) {
-                let e = map
-                    .entry((get_str(c, "address_id"), get_str(c, "type_hash"), ct))
-                    .or_default();
-                e.0 += decimal_to_f64(c, "capacity");
-                e.1 += decimal_to_f64(c, "udt_amount");
+    for c in &in_cells {
+        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
+        if matches!(
+            ct.as_str(),
+            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
+        ) {
+            let k = (get_str(c, "address_id"), get_str(c, "type_hash"), ct);
+            if !udt_in.contains_key(&k) {
+                udt_keys.push(k.clone());
             }
+            let e = udt_in.entry(k).or_default();
+            e.0 += decimal_to_f64(c, "capacity");
+            e.1 += decimal_to_f64(c, "udt_amount");
         }
     }
-    let udt_keys: std::collections::BTreeSet<(String, String, String)> =
-        udt_in.keys().chain(udt_out.keys()).cloned().collect();
+    for c in &out_cells {
+        let ct = enum_name("cell_type", c.get("cell_type").unwrap_or(&Value::Null))
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
+        if matches!(
+            ct.as_str(),
+            "udt" | "omiga_inscription" | "xudt" | "xudt_compatible"
+        ) {
+            let k = (get_str(c, "address_id"), get_str(c, "type_hash"), ct);
+            if !udt_in.contains_key(&k) && !udt_out.contains_key(&k) {
+                udt_keys.push(k.clone());
+            }
+            let e = udt_out.entry(k).or_default();
+            e.0 += decimal_to_f64(c, "capacity");
+            e.1 += decimal_to_f64(c, "udt_amount");
+        }
+    }
     for k in udt_keys {
         let (ci, ai) = udt_in.get(&k).copied().unwrap_or((0.0, 0.0));
         let (co, ao) = udt_out.get(&k).copied().unwrap_or((0.0, 0.0));
         let u = udt_meta.get(&k.1);
-        per_addr.entry(k.0.clone()).or_default().push(serde_json::json!({
-            "capacity": format_rails_float_str(co - ci),
-            "cell_type": k.2,
-            "udt_info": {
-                "symbol": u.map(|x| get_str(x, "symbol")).unwrap_or_default(),
-                "decimal": u.map(|x| get_str(x, "decimal")).unwrap_or_default(),
-                "type_hash": k.1,
-                "amount": format!("{:.6}", ao - ai),
-            },
-        }));
+        push_transfer(
+            &mut addr_order,
+            &mut per_addr,
+            k.0.clone(),
+            serde_json::json!({
+                "capacity": format_rails_float_str(co - ci),
+                "cell_type": k.2,
+                "udt_info": {
+                    "symbol": u.map(|x| get_str(x, "symbol")).unwrap_or_default(),
+                    "decimal": u.map(|x| get_str(x, "decimal")).unwrap_or_default(),
+                    "type_hash": k.1,
+                    "amount": format!("{:.6}", ao - ai),
+                },
+            }),
+        );
     }
     let mut transfers: Vec<Value> = Vec::new();
-    for (aid, tlist) in per_addr {
-        if let Some(btc_addr) = btc_by_ckb_addr.get(&aid) {
-            transfers.push(serde_json::json!({
-                "address": btc_addr,
-                "transfers": tlist,
-            }));
+    for aid in addr_order {
+        if let Some(tlist) = per_addr.remove(&aid) {
+            if let Some(btc_addr) = btc_by_ckb_addr.get(&aid) {
+                transfers.push(serde_json::json!({
+                    "address": btc_addr,
+                    "transfers": tlist,
+                }));
+            }
         }
     }
 
@@ -1426,8 +1475,8 @@ async fn blocks_by_epoch(State(s): State<AppState>, Query(q): Query<Q>) -> Respo
         .unwrap_or(0);
     let Some(b) = one_bound(
         &s,
-        "SELECT * FROM blocks WHERE epoch = $1 AND block_index_in_epoch = $2 LIMIT 1",
-        &[int(epoch_num), int(epoch_idx)],
+        "SELECT * FROM blocks WHERE epoch = $1 ORDER BY number ASC LIMIT 1 OFFSET $2",
+        &[int(epoch_num), int(epoch_idx.max(0))],
     )
     .await
     else {

@@ -168,11 +168,18 @@ pub fn hash_bytea_variants(v: &str) -> Vec<Vec<u8>> {
     out
 }
 
-pub async fn count_bound(s: &AppState, sql: &str, params: &[ckb_explorer_core::db::Bound]) -> i64 {
+pub async fn count_bound_opt(
+    s: &AppState,
+    sql: &str,
+    params: &[ckb_explorer_core::db::Bound],
+) -> Option<i64> {
     one_bound(s, sql, params)
         .await
-        .map(|r| crate::http::get_str(&r, "c").parse().unwrap_or(0))
-        .unwrap_or(0)
+        .and_then(|r| crate::http::get_str(&r, "c").parse().ok())
+}
+
+pub async fn count_bound(s: &AppState, sql: &str, params: &[ckb_explorer_core::db::Bound]) -> i64 {
+    count_bound_opt(s, sql, params).await.unwrap_or(0)
 }
 
 pub fn int_list(v: &[String]) -> ckb_explorer_core::db::Bound {
