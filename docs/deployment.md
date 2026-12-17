@@ -84,6 +84,8 @@ production — those are for local test databases only.
 
 ## 3. Environment variables
 
+See [`.env.example`](../.env.example) for the complete template of all supported variables.
+
 ```bash
 # Database (same PostgreSQL as Rails; use a read-only user during shadow phase)
 DATABASE_URL=postgres://user:pass@db-host:5432/ckb_explorer
@@ -105,6 +107,8 @@ SECRET_KEY_BASE=<same value as production Rails>   # Portfolio JWT compatibility
 AUTH_ACCESS_EXPIRE=<same value as production Rails>
 CKB_NET_MODE=mainnet
 RAILS_ENV=production
+# Optional extra CORS origins (comma-separated exact origins or /regex/, matching Rails)
+# PARTNER_DOMAINS="/localhost:\d*/"
 
 # External services used by read/write endpoints
 CKB_NODE_URL=http://localhost:8114
