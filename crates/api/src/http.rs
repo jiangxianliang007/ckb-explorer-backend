@@ -87,6 +87,8 @@ pub fn v2_data(v: Value) -> Value {
     serde_json::json!({ "data": v })
 }
 
+pub const MAX_PAGE: i64 = 10_000_000;
+
 pub fn pagination(q: &Q) -> Result<(i64, i64), ApiError> {
     let page: i64 = q
         .get("page")
@@ -115,7 +117,7 @@ pub fn pagination(q: &Q) -> Result<(i64, i64), ApiError> {
             )
         })?
         .unwrap_or(10);
-    if page < 1 {
+    if !(1..=MAX_PAGE).contains(&page) {
         return Err(ApiError::new(
             "Page Param Invalid",
             "Params page should be a integer",
@@ -193,4 +195,25 @@ pub fn csv_response(filename: &str, header: &[&str], rows: Vec<Vec<String>>) -> 
         format!("attachment;filename={filename}").parse().unwrap(),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_enforces_max_page() {
+        let mut q = Q::new();
+        q.insert("page".into(), MAX_PAGE.to_string());
+        assert_eq!(pagination(&q).unwrap(), (MAX_PAGE, 10));
+
+        q.insert("page".into(), (MAX_PAGE + 1).to_string());
+        let err = pagination(&q).unwrap_err();
+        assert_eq!(err.code, 1007);
+        assert_eq!(err.status, 400);
+
+        q.insert("page".into(), i64::MAX.to_string());
+        let err = pagination(&q).unwrap_err();
+        assert_eq!(err.code, 1007);
+    }
 }

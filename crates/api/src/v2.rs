@@ -2168,7 +2168,7 @@ async fn nft_collections(
     let page: i64 = q
         .get("page")
         .and_then(|v| v.parse().ok())
-        .filter(|&n| n >= 1)
+        .filter(|&n| (1..=MAX_PAGE).contains(&n))
         .unwrap_or(1);
     let per: i64 = q
         .get("items")
@@ -2188,25 +2188,26 @@ async fn nft_collections(
         next_idx += 1;
     }
     if let Some(raw_tags) = q.get("tags").filter(|v| !v.is_empty()) {
-        let valid: Vec<&str> = raw_tags
+        let valid: Vec<String> = raw_tags
             .split(',')
-            .filter_map(|t| TOKEN_COLLECTION_VALID_TAGS.iter().copied().find(|&v| v == t))
+            .filter_map(|t| {
+                TOKEN_COLLECTION_VALID_TAGS
+                    .iter()
+                    .copied()
+                    .find(|&v| v == t)
+                    .map(str::to_string)
+            })
             .collect();
         let is_union = q.get("union").map(|v| !v.is_empty()).unwrap_or(false);
         if !valid.is_empty() {
-            let arr = valid
-                .iter()
-                .map(|t| format!("'{t}'"))
-                .collect::<Vec<_>>()
-                .join(",");
             if is_union {
-                conds.push(format!("tags && ARRAY[{arr}]::varchar[]"));
+                conds.push(format!("tags && ${next_idx}::varchar[]"));
             } else {
-                conds.push(format!("tags @> ARRAY[{arr}]::varchar[]"));
+                conds.push(format!("tags @> ${next_idx}::varchar[]"));
             }
+            params.push(text_list(&valid));
         }
     }
-    let _ = next_idx;
 
     let sort_raw = q.get("sort").map(|s| s.as_str()).unwrap_or("id.desc");
     let (sort_key, order_opt) = match sort_raw.split_once('.') {
@@ -2501,7 +2502,7 @@ async fn nft_items_index_impl(
     let page: i64 = q
         .get("page")
         .and_then(|v| v.parse().ok())
-        .filter(|&n| n >= 1)
+        .filter(|&n| (1..=MAX_PAGE).contains(&n))
         .unwrap_or(1);
     let per: i64 = q
         .get("items")
@@ -2745,7 +2746,7 @@ async fn nft_transfers_impl(s: &AppState, q: &Q, path_coll_id: Option<&str>) -> 
     let page: i64 = q
         .get("page")
         .and_then(|v| v.parse().ok())
-        .filter(|&p| p > 0)
+        .filter(|&p| (1..=MAX_PAGE).contains(&p))
         .unwrap_or(1);
     let per: i64 = q
         .get("limit")
@@ -3372,7 +3373,7 @@ async fn rgb_live_cells(State(s): State<AppState>, Query(q): Query<Q>) -> Respon
     let page: i64 = q
         .get("page")
         .and_then(|v| v.parse().ok())
-        .filter(|&n| n >= 1)
+        .filter(|&n| (1..=MAX_PAGE).contains(&n))
         .unwrap_or(1);
     let per: i64 = q
         .get("page_size")
@@ -4065,15 +4066,15 @@ async fn fiber_graph_nodes(State(s): State<AppState>, Query(q): Query<Q>) -> Res
     };
     let offset = (page - 1).max(0) * per;
     let (rows, total) = if let Some(search) = q.get("q").filter(|v| !v.is_empty()) {
-        let pat = format!("%{}%", search.to_lowercase());
+        let pat = format!("%{}%", escape_like(&search.to_lowercase()));
         let p1 = [txt(&pat)];
         let p2 = [txt(&pat)];
-        let sql = format!("SELECT * FROM fiber_graph_nodes WHERE LOWER(node_name) LIKE $1 OR LOWER(node_id) LIKE $1 OR LOWER(peer_id) LIKE $1 ORDER BY id DESC LIMIT {per} OFFSET {offset}");
+        let sql = format!("SELECT * FROM fiber_graph_nodes WHERE LOWER(node_name) LIKE $1 ESCAPE '\\' OR LOWER(node_id) LIKE $1 ESCAPE '\\' OR LOWER(peer_id) LIKE $1 ESCAPE '\\' ORDER BY id DESC LIMIT {per} OFFSET {offset}");
         tokio::join!(
             all_bound(&s, &sql, &p1),
             count_bound(
                 &s,
-                "SELECT count(*) AS c FROM fiber_graph_nodes WHERE LOWER(node_name) LIKE $1 OR LOWER(node_id) LIKE $1 OR LOWER(peer_id) LIKE $1",
+                "SELECT count(*) AS c FROM fiber_graph_nodes WHERE LOWER(node_name) LIKE $1 ESCAPE '\\' OR LOWER(node_id) LIKE $1 ESCAPE '\\' OR LOWER(peer_id) LIKE $1 ESCAPE '\\'",
                 &p2,
             ),
         )

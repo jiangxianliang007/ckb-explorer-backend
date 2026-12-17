@@ -189,3 +189,31 @@ pub fn int_list(v: &[String]) -> ckb_explorer_core::db::Bound {
 pub fn text_list(v: &[String]) -> ckb_explorer_core::db::Bound {
     ckb_explorer_core::db::Bound::TextList(v.to_vec())
 }
+
+/// Escape PostgreSQL `LIKE` wildcards (`\`, `%`, `_`) so user input is matched literally
+/// when paired with `ESCAPE '\'`.
+pub fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like;
+
+    #[test]
+    fn escape_like_escapes_wildcards_and_backslash() {
+        assert_eq!(escape_like("ckb"), "ckb");
+        assert_eq!(escape_like("100%_test\\path"), r"100\%\_test\\path");
+        assert_eq!(escape_like("%%%"), r"\%\%\%");
+    }
+}

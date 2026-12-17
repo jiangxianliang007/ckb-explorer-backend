@@ -2574,7 +2574,7 @@ async fn address_show(
     let page: i64 = q
         .get("page")
         .and_then(|v| v.parse().ok())
-        .filter(|&n| n >= 1)
+        .filter(|&n| (1..=MAX_PAGE).contains(&n))
         .unwrap_or(1);
     let per: i64 = q
         .get("page_size")
@@ -3303,11 +3303,11 @@ async fn find_udt(s: &AppState, type_hash: &str) -> Option<Map<String, Value>> {
     .await
 }
 async fn udt_queries(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let key = q.get("q").cloned().unwrap_or_default().to_lowercase();
+    let key = escape_like(&q.get("q").cloned().unwrap_or_default().to_lowercase());
     let pat = format!("%{key}%");
     let rows = all_bound(
         &s,
-        "SELECT id, full_name, symbol, udt_type, type_hash, icon_file FROM udts WHERE LOWER(full_name) LIKE $1 OR LOWER(symbol) LIKE $1",
+        "SELECT id, full_name, symbol, udt_type, type_hash, icon_file FROM udts WHERE LOWER(full_name) LIKE $1 ESCAPE '\\' OR LOWER(symbol) LIKE $1 ESCAPE '\\'",
         &[txt(&pat)],
     )
     .await;
@@ -4136,7 +4136,8 @@ async fn epoch_stat(
     let limit_opt = q
         .get("limit")
         .and_then(|v| v.parse::<i64>().ok())
-        .filter(|&n| n > 0);
+        .filter(|&n| n > 0)
+        .map(|n| n.min(100_000));
     let mut rows = if let Some(lim) = limit_opt {
         let mut r = all(
             &s,
@@ -5015,27 +5016,27 @@ async fn udt_list(s: AppState, q: Q, kind: &str) -> Response {
             conds.push("u.udt_type IN (0, 5, 6, 8)".to_string());
         }
     }
-    let _ = idx;
-
     if matches!(kind, "xudt" | "all") {
         if let Some(raw_tags) = q.get("tags").filter(|v| !v.is_empty()) {
-            let valid: Vec<&str> = raw_tags
+            let valid: Vec<String> = raw_tags
                 .split(',')
-                .filter_map(|t| XUDT_VALID_TAGS.iter().copied().find(|&v| v == t))
+                .filter_map(|t| {
+                    XUDT_VALID_TAGS
+                        .iter()
+                        .copied()
+                        .find(|&v| v == t)
+                        .map(str::to_string)
+                })
                 .collect();
             if !valid.is_empty() {
                 joins.push_str(" JOIN xudt_tags xt ON xt.udt_id = u.id");
-                let arr = valid
-                    .iter()
-                    .map(|t| format!("'{t}'"))
-                    .collect::<Vec<_>>()
-                    .join(",");
                 let is_union = q.get("union").map(|v| !v.is_empty()).unwrap_or(false);
                 if is_union {
-                    conds.push(format!("xt.tags && ARRAY[{arr}]::varchar[]"));
+                    conds.push(format!("xt.tags && ${idx}::varchar[]"));
                 } else {
-                    conds.push(format!("xt.tags @> ARRAY[{arr}]::varchar[]"));
+                    conds.push(format!("xt.tags @> ${idx}::varchar[]"));
                 }
+                params.push(text_list(&valid));
             }
         }
     }

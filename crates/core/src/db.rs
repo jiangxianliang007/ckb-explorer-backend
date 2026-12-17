@@ -280,7 +280,7 @@ pub async fn page_table(
         };
         sqlx::query_scalar(&total_sql).fetch_one(pool).await?
     };
-    let offset = (page - 1).max(0) * per;
+    let offset = page.saturating_sub(1).max(0).saturating_mul(per);
     let sql = if where_clause.is_empty() {
         format!("SELECT * FROM {table} ORDER BY {order_col} {dir} LIMIT {per} OFFSET {offset}")
     } else {
@@ -301,7 +301,7 @@ pub async fn page_table_rows(
 ) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
     let where_clause_owned = soft_delete_clause(table, where_clause);
     let where_clause = where_clause_owned.as_str();
-    let offset = (page - 1).max(0) * per;
+    let offset = page.saturating_sub(1).max(0).saturating_mul(per);
     let sql = if where_clause.is_empty() {
         format!("SELECT {columns} FROM {table} ORDER BY {order_expr} LIMIT {per} OFFSET {offset}")
     } else {
@@ -325,7 +325,7 @@ pub async fn fast_page_table_rows(
     let where_clause_owned = soft_delete_clause(table, where_clause);
     let where_clause = where_clause_owned.as_str();
     let dir = if asc { "ASC" } else { "DESC" };
-    let offset = (page - 1).max(0) * per;
+    let offset = page.saturating_sub(1).max(0).saturating_mul(per);
     let inner_where = if where_clause.is_empty() {
         String::new()
     } else {
