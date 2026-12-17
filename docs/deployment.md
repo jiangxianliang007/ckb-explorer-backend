@@ -39,12 +39,12 @@ docker build --target diff-sidecar -t ckb-explorer-diff-sidecar:local .
 
 The GitHub Actions workflow builds both images for `linux/amd64` and
 `linux/arm64`, validates pull requests without publishing, and publishes to
-GHCR on pushes to `master` and version tags. Image names in this repository:
+GHCR on pushes to `main` and version tags. Image names in this repository:
 
-- `ghcr.io/quake/ckb-explorer-rust`
-- `ghcr.io/quake/ckb-explorer-rust-diff-sidecar`
+- `ghcr.io/nervosnetwork/ckb-explorer-backend`
+- `ghcr.io/nervosnetwork/ckb-explorer-backend-diff-sidecar`
 
-Use a `sha-<commit>` tag or a digest for deployments; `latest` follows `master`.
+Use a `sha-<commit>` tag or a digest for deployments; `latest` follows `main`.
 Package visibility is controlled in GHCR. The API image uses `/app` as its
 working directory and includes `config/settings.mainnet.yml` and
 `config/settings.testnet.yml`. Set `CKB_NET_MODE` to `mainnet` or `testnet`;
@@ -295,4 +295,4 @@ cargo run -p parity --bin parity-diff -- \
 | Empty lists / unexpected 404s everywhere | PostgreSQL unreachable at startup (process continues without DB — check journal for `postgres connect failed`) |
 | `is_special` always false, missing lock-script tags | `config/settings.*.yml` not found from the working directory |
 | Portfolio login works on Rails but not Rust (or vice versa) | `SECRET_KEY_BASE` differs between the two services |
-| Sidecar process exits immediately with a routing panic | Old binary built before the wildcard-route fix — rebuild from current `master` |
+| Sidecar process exits immediately with a routing panic | Old binary built before the wildcard-route fix — rebuild from current `main` |

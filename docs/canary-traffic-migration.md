@@ -29,8 +29,8 @@ Because `diff-sidecar` replays every sampled mirrored request independently to b
 
 Before routing live client traffic to Rust, verify the following items:
 
-### 2.1 Deploy Latest `master` Image
-Ensure the Rust API deployment is running the latest `master` build, which includes:
+### 2.1 Deploy Latest `main` Image
+Ensure the Rust API deployment is running the latest `main` build, which includes:
 - `/api/v2/scripts/ckb_transactions` parity fixes
 - Mainnet CKB2019 short ACP address `code_hash` fix
 - `/api/v2/transactions/:id/raw` PG assembly + 10m Redis cache
