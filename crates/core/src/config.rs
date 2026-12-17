@@ -10,8 +10,6 @@ pub struct Config {
     pub db_statement_timeout_ms: u64,
     pub redis_url: Option<String>,
     pub port: u16,
-    pub secret_key_base: String,
-    pub auth_access_expire: i64,
     pub ckb_node_url: String,
     pub ckb_ws_url: String,
     pub das_indexer_url: String,
@@ -185,12 +183,6 @@ impl Default for Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3000),
-            secret_key_base: env::var("SECRET_KEY_BASE")
-                .unwrap_or_else(|_| "development-secret".to_string()),
-            auth_access_expire: env::var("AUTH_ACCESS_EXPIRE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1296000),
             ckb_node_url: env::var("CKB_NODE_URL")
                 .unwrap_or_else(|_| "http://localhost:8114".to_string()),
             ckb_ws_url: env::var("CKB_WS_URL")
@@ -273,8 +265,6 @@ mod tests {
             db_statement_timeout_ms: 15_000,
             redis_url: None,
             port: 3000,
-            secret_key_base: String::new(),
-            auth_access_expire: 0,
             ckb_node_url: String::new(),
             ckb_ws_url: String::new(),
             das_indexer_url: String::new(),

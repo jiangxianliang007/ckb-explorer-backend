@@ -189,29 +189,3 @@ async fn pg_address_udt_cells() {
     let v = j(r).await;
     assert_eq!(v["data"]["type"], "block");
 }
-
-#[tokio::test]
-#[ignore = "requires TEST_DATABASE_URL with seeded PG"]
-async fn pg_portfolio_flow() {
-    let Some(app) = app_with_pg().await else {
-        panic!("TEST_DATABASE_URL not set");
-    };
-    let req = Request::builder().method("POST").uri("/api/v2/portfolio/sessions")
-        .header("content-type", "application/json")
-        .body(Body::from(r#"{"address":"ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h","message":"aabb","signature":"ccdd"}"#)).unwrap();
-    let r = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let v = j(r).await;
-    let jwt = v["jwt"].as_str().unwrap().to_string();
-    let req = Request::builder()
-        .method("GET")
-        .uri("/api/v2/portfolio/statistics")
-        .header("authorization", format!("Bearer {jwt}"))
-        .body(Body::empty())
-        .unwrap();
-    let r = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let v = j(r).await;
-    assert_eq!(v["data"]["balance"], "10000000000");
-    assert_eq!(v["data"]["dao_compensation"], "1100");
-}

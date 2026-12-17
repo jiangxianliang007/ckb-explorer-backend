@@ -15,7 +15,6 @@ pub struct AppState {
     pub ssri: Arc<dyn SsriClient>,
     pub ckb_rpc: Arc<dyn RpcClient>,
     pub mailer: Arc<dyn Mailer>,
-    pub verifier: Arc<dyn SignatureVerifier>,
 }
 
 struct FakeExt;
@@ -66,7 +65,6 @@ impl AppState {
             ssri: Arc::new(HttpExternal::new(cfg.ssri_url.clone())),
             ckb_rpc: Arc::new(HttpExternal::new(Some(cfg.ckb_node_url.clone()))),
             mailer: Arc::new(SmtpMailer::from_env()),
-            verifier: Arc::new(CkbSignatureVerifier),
             cfg,
             pool,
             cache,
@@ -85,7 +83,6 @@ impl AppState {
             ssri: fake.clone(),
             ckb_rpc: fake.clone(),
             mailer: Arc::new(NullMailer),
-            verifier: Arc::new(AcceptAllVerifier),
         }
     }
     pub async fn cache_get(&self, key: &str) -> Option<String> {

@@ -54,20 +54,17 @@ Ensure the Rust API deployment is running the latest `main` build, which include
 
 ## 3. Traffic Scope: Read-Only Canary First, Keep Writes on Rails
 
-`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. Consequently, the **5 write endpoints** have not been validated under live shadow traffic and still have parity gaps in Rust:
+`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. After retiring legacy Fiber Peers (`POST /api/v2/fiber/peers`) and unused Portfolio endpoints (see [rails-intentional-differences.md](rails-intentional-differences.md#8-removed-legacy--unused-endpoints)), only **2 active write endpoints** remain and must stay on Rails for Phase 1:
 
 | Endpoint | Purpose | Why It Must Stay on Rails for Now |
 |---|---|---|
 | `PUT/PATCH /api/v1/udts/:id` | Submit or update UDT metadata (`symbol`, `description`, `icon_file`, `email`, etc.) | Rust does not yet persist `email`/`published` on initial submit, enforce xUDT read-only fields, validate email format, or check 10-minute verification token expiry. |
 | `PUT/PATCH /api/v1/udt_verifications/:id` | Send 6-digit email verification code for UDT updates | Rust does not yet persist `sent_at`/`last_ip`, enforce 1-minute rate limiting, or support localized email templates; requires SMTP credentials on Rust pods. |
-| `POST /api/v2/portfolio/sessions` | Wallet signature sign-in and JWT issuance | Rust does not yet forward `pub_key` or check address network mode; requires identical `SECRET_KEY_BASE` with Rails to share JWTs. |
-| `PUT/PATCH /api/v2/portfolio/user` | Update Portfolio user display name | Requires identical `SECRET_KEY_BASE` with Rails; keep grouped with Portfolio writes. |
-| `POST /api/v2/portfolio/addresses` | Bind watched addresses to a Portfolio user | Rust skips unknown addresses instead of `find_or_create_by_address_hash` like Rails. |
 
 **Routing policy for Phase 1 Canary:**
-- **Canary to Rust (`X%`)**: Read-only `GET` and `HEAD` requests under `/api/` (excluding `/api/v2/portfolio/` unless `SECRET_KEY_BASE` is confirmed identical between Rails and Rust).
+- **Canary to Rust (`X%`)**: Read-only `GET` and `HEAD` requests under `/api/`.
 - **Optional Read-Only `POST` Canary**: The three read-only query `POST` endpoints (`POST /api/v1/transactions/query`, `POST /api/v2/das_accounts`, `POST /api/v2/bitcoin_transactions`) have already been shadow-tested by `diff-sidecar` and can be safely included in the canary split once `GET`/`HEAD` is stable.
-- **Always Route to Rails (`100%`)**: All `PUT`, `PATCH`, `DELETE` requests, all mutating `POST` endpoints, `/api/v2/portfolio/*` (until `SECRET_KEY_BASE` parity is verified), and `/sidekiq`.
+- **Always Route to Rails (`100%`)**: All `PUT`, `PATCH`, `DELETE` requests, any remaining mutating `POST` endpoints, and `/sidekiq`.
 
 ---
 
@@ -109,11 +106,8 @@ http {
     }
 
     # 3. Route only verified read-only requests to Rust when selected by canary.
-    #    Keep all writes (PUT/PATCH/DELETE/mutating POST) and Portfolio on Rails.
+    #    Keep all writes (PUT/PATCH/DELETE/mutating POST) on Rails.
     map "$request_method:$uri:$canary_bucket" $target_backend {
-        # Keep Portfolio on Rails until SECRET_KEY_BASE & write parity are enabled
-        ~^[^:]+:/api/v2/portfolio(/|$)                     rails_backend;
-
         # Canary GET/HEAD API traffic to Rust
         ~^(GET|HEAD):/api/.*:rust$                         rust_backend;
 
@@ -242,5 +236,4 @@ No database rollback is required because Phase 1 canary routes only read-only en
 
 Once read traffic is stably running at `100%` on Rust, complete the following before routing writes to Rust:
 1. Close the remaining parity gaps on `PUT /api/v1/udts/:id` and `PUT /api/v1/udt_verifications/:id`, and configure SMTP credentials on Rust pods.
-2. Share `SECRET_KEY_BASE` between Rails and Rust, complete `pub_key` and `find_or_create_by_address_hash` parity on Portfolio endpoints, and verify end-to-end on Testnet.
-3. Test all 5 write endpoints directly against Rust on Testnet before removing the write-to-Rails rules in Nginx.
+2. Test both UDT write endpoints directly against Rust on Testnet before removing the write-to-Rails rules in Nginx.

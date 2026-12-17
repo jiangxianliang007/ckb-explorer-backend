@@ -171,20 +171,6 @@ async fn all_routes_against_seeded_pg() {
     state.mailer = mailer.clone();
     let app = build_router(state);
 
-    // login for portfolio JWT
-    let req = v2(
-        "POST",
-        "/api/v2/portfolio/sessions",
-        Some(&format!(
-            r#"{{"address":"{SEED_ADDR}","message":"aabb","signature":"ccdd"}}"#
-        )),
-        None,
-    );
-    let (s, text) = status_and_text(&app, req).await;
-    assert_eq!(s, StatusCode::OK, "sessions login: {text}");
-    let jwt_val: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let jwt = jwt_val["jwt"].as_str().expect("jwt").to_string();
-
     let failures: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let check = |label: &str, got: StatusCode, want: StatusCode, body: &str| {
         if got != want {
@@ -473,41 +459,18 @@ async fn all_routes_against_seeded_pg() {
         .await;
         check("POST fiber peers removed", s, StatusCode::NOT_FOUND, &body);
     }
-    // Portfolio (JWT)
-    for uri in [
-        "/api/v2/portfolio/statistics",
-        "/api/v2/portfolio/udt_accounts",
-        "/api/v2/portfolio/ckb_transactions?page=1&page_size=10",
-        "/api/v2/portfolio/ckb_transactions/download_csv",
+    // Portfolio routes are removed (return 404)
+    for (method, uri) in [
+        ("POST", "/api/v2/portfolio/sessions"),
+        ("PUT", "/api/v2/portfolio/user"),
+        ("POST", "/api/v2/portfolio/addresses"),
+        ("GET", "/api/v2/portfolio/statistics"),
+        ("GET", "/api/v2/portfolio/udt_accounts"),
+        ("GET", "/api/v2/portfolio/ckb_transactions?page=1&page_size=10"),
+        ("GET", "/api/v2/portfolio/ckb_transactions/download_csv"),
     ] {
-        let (s, body) = status_and_text(&app, v2("GET", uri, None, Some(&jwt))).await;
-        check(uri, s, StatusCode::OK, &body);
-    }
-    {
-        let (s, body) = status_and_text(
-            &app,
-            v2(
-                "POST",
-                "/api/v2/portfolio/addresses",
-                Some(&format!(r#"{{"addresses":["{das_addr}"]}}"#)),
-                Some(&jwt),
-            ),
-        )
-        .await;
-        check("POST portfolio addresses", s, StatusCode::NO_CONTENT, &body);
-    }
-    {
-        let (s, body) = status_and_text(
-            &app,
-            v2(
-                "PUT",
-                "/api/v2/portfolio/user",
-                Some(r#"{"name":"New Name"}"#),
-                Some(&jwt),
-            ),
-        )
-        .await;
-        check("PUT portfolio user", s, StatusCode::NO_CONTENT, &body);
+        let (s, body) = status_and_text(&app, v2(method, uri, None, None)).await;
+        check(&format!("{method} {uri} removed"), s, StatusCode::NOT_FOUND, &body);
     }
 
     // --- body/shape assertions (not just status) ---

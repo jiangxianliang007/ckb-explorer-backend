@@ -368,49 +368,20 @@ async fn v1_csv_headers() {
     assert!(body_text(r).await.starts_with("Blockno,Transactions"));
 }
 #[tokio::test]
-async fn v2_portfolio_jwt_flow_no_db() {
-    // statistics without JWT -> 400 code 2006
-    let r = app()
-        .oneshot(plain("GET", "/api/v2/portfolio/statistics"))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(r).await[0]["code"], 2006);
-    // session with non-hex message -> 2003
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v2/portfolio/sessions")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            r#"{"address":"ckb1xyz","message":"zz","signature":"abcd"}"#,
-        ))
-        .unwrap();
-    let r = app().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(body_json(r).await[0]["code"], 2003);
-    // valid session -> jwt
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v2/portfolio/sessions")
-        .header("content-type", "application/json")
-        .body(Body::from(
-            r#"{"address":"ckb1xyz","message":"aabb","signature":"ccdd"}"#,
-        ))
-        .unwrap();
-    let r = app().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let v = body_json(r).await;
-    let jwt = v["jwt"].as_str().unwrap();
-    assert_eq!(jwt.split('.').count(), 3);
-    // use jwt on statistics (no DB -> accepted, address_count 0)
-    let req = Request::builder()
-        .method("GET")
-        .uri("/api/v2/portfolio/statistics")
-        .header("authorization", format!("Bearer {jwt}"))
-        .body(Body::empty())
-        .unwrap();
-    let r = app().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
+async fn v2_portfolio_routes_removed() {
+    for (m, u) in [
+        ("POST", "/api/v2/portfolio/sessions"),
+        ("PUT", "/api/v2/portfolio/user"),
+        ("PATCH", "/api/v2/portfolio/user"),
+        ("POST", "/api/v2/portfolio/addresses"),
+        ("GET", "/api/v2/portfolio/statistics"),
+        ("GET", "/api/v2/portfolio/udt_accounts"),
+        ("GET", "/api/v2/portfolio/ckb_transactions"),
+        ("GET", "/api/v2/portfolio/ckb_transactions/download_csv"),
+    ] {
+        let r = app().oneshot(plain(m, u)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{m} {u}");
+    }
 }
 #[tokio::test]
 async fn v2_fiber_and_das_and_csv() {

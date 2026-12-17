@@ -84,3 +84,29 @@ Several legacy Rails queries sort by a non-unique column without a secondary tie
 - `/api/v2/nft/transfers` (ties on `transaction_id`)
 - `/api/v2/nft/collections?sort=transactions.desc` (ties on `transfers_count`)
 - `/api/v1/transactions/:id` `cell_deps[*].script` when a single `dep_group` cell matches multiple `contracts` rows with `is_primary = true` (Rails `has_one` runs an unordered `LIMIT 1`, whereas Rust orders deterministically by `ct.id ASC`)
+
+---
+
+## 8. Removed Legacy / Unused Endpoints
+
+The following endpoints from legacy `ckb-explorer` are intentionally **not served** by `ckb-explorer-backend` (requests return standard `404 {"message":"Not Found"}`):
+
+### 8.1 Legacy Fiber Peers & Channels
+- **Removed routes**:
+  - `GET /api/v2/fiber/peers`
+  - `POST /api/v2/fiber/peers`
+  - `GET /api/v2/fiber/peers/:peer_id`
+  - `GET /api/v2/fiber/channels/:channel_id`
+- **Rationale**: Superseded by the Fiber Gossip Graph endpoints (`/api/v2/fiber/graph_nodes*`, `/api/v2/fiber/graph_channels`, `/api/v2/fiber/statistics*`). Also removes an unauthenticated SSRF vector where `POST /api/v2/fiber/peers` probed arbitrary user-supplied RPC URLs.
+- **Cross-repo cleanup**: Removed in parallel from legacy Rails (`nervosnetwork/ckb-explorer#2974`) and frontend (`nervosnetwork/ckb-explorer-frontend#2179`). Existing database tables (`fiber_peers`, `fiber_channels`) are left untouched.
+
+### 8.2 Portfolio Endpoints
+- **Removed routes**:
+  - `POST /api/v2/portfolio/sessions`
+  - `PUT /api/v2/portfolio/user` (`PATCH`)
+  - `POST /api/v2/portfolio/addresses`
+  - `GET /api/v2/portfolio/statistics`
+  - `GET /api/v2/portfolio/udt_accounts`
+  - `GET /api/v2/portfolio/ckb_transactions`
+  - `GET /api/v2/portfolio/ckb_transactions/download_csv`
+- **Rationale**: Never integrated into `ckb-explorer-frontend` (0 references across codebase and history) and receives 0 production traffic on Mainnet and Testnet. Removing Portfolio eliminates JWT/`SECRET_KEY_BASE` coupling between Rails and Rust. Existing database tables (`users`, `portfolios`) are left untouched.

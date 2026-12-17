@@ -17,7 +17,6 @@ thiserror.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-jsonwebtoken.workspace = true
 lettre.workspace = true
 bigdecimal.workspace = true
 hex.workspace = true

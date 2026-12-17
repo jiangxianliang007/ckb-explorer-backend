@@ -103,8 +103,6 @@ REDIS_URL=redis://redis-host:6379/1
 # RUST_LOG=info,sqlx::query=warn
 
 PORT=3001                        # internal only; Nginx proxies to it
-SECRET_KEY_BASE=<same value as production Rails>   # Portfolio JWT compatibility
-AUTH_ACCESS_EXPIRE=<same value as production Rails>
 CKB_NET_MODE=mainnet
 RAILS_ENV=production
 # Optional extra CORS origins (comma-separated exact origins or /regex/, matching Rails)
@@ -128,8 +126,6 @@ Notes:
 - If the PostgreSQL connection fails at startup, the process logs a warning
   and continues **without a database** (endpoints return empty/404). Check the
   journal right after startup if responses look empty.
-- `SECRET_KEY_BASE` must match Rails exactly, otherwise Portfolio JWTs issued
-  by one service will not validate on the other.
 
 ## 4. Run with systemd
 
@@ -298,5 +294,4 @@ cargo run -p parity --bin parity-diff -- \
 | `415`/`406` errors from Rust | Client did not send `Content-Type`/`Accept: application/vnd.api+json` (required for all V1 endpoints except `market_data` and `external/stats`) |
 | Empty lists / unexpected 404s everywhere | PostgreSQL unreachable at startup (process continues without DB — check journal for `postgres connect failed`) |
 | `is_special` always false, missing lock-script tags | `config/settings.*.yml` not found from the working directory |
-| Portfolio login works on Rails but not Rust (or vice versa) | `SECRET_KEY_BASE` differs between the two services |
 | Sidecar process exits immediately with a routing panic | Old binary built before the wildcard-route fix — rebuild from current `main` |

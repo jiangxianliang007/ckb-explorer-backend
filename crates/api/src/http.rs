@@ -1,5 +1,5 @@
 use axum::{
-    http::{header, HeaderMap, StatusCode},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -193,14 +193,4 @@ pub fn csv_response(filename: &str, header: &[&str], rows: Vec<Vec<String>>) -> 
         format!("attachment;filename={filename}").parse().unwrap(),
     );
     resp
-}
-
-pub fn auth_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .split_whitespace()
-        .last()
-        .map(|s| s.to_string())
 }
