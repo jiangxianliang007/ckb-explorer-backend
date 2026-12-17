@@ -267,7 +267,7 @@ curl -H 'Content-Type: application/vnd.api+json' \
 
 Then inspect the collected sidecar logs for sustained real differences over 24h per
 route batch (absence of differences alone does not prove successful replay) before cutting that batch over by changing its `proxy_pass` to
-`rust_backend` (rollback: revert the line and `nginx -s reload`).
+`rust_backend` (rollback: revert the line and `nginx -s reload`). For progressive percentage-based read traffic cutover while keeping continuous 1% shadow diffing active (and keeping write endpoints on Rails), see [canary-traffic-migration.md](canary-traffic-migration.md).
 
 Off-line spot checks against a running Rails instance are also available:
 
