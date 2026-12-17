@@ -1,8 +1,8 @@
 # Canary Traffic Migration Guide (Partial Cutover with Continuous Diff)
 
-This guide explains how to progressively shift live read traffic from the legacy Rails API to `ckb-explorer-rust` while keeping continuous shadow diffing (`diff-sidecar`) active in parallel.
+This guide explains how to progressively shift **all `/api/` traffic** (reads and writes) from the legacy Rails API to `ckb-explorer-backend` (Rust) by percentage while keeping continuous shadow diffing (`diff-sidecar`) active in parallel.
 
-For initial binary/container deployment and shadow-only setup, see [deployment.md](deployment.md). For documented intentional wire-format differences between Rust and legacy Rails, see [rails-intentional-differences.md](rails-intentional-differences.md).
+For initial binary/container deployment and shadow-only setup, see [deployment.md](deployment.md). For documented intentional wire-format differences and retired legacy endpoints, see [rails-intentional-differences.md](rails-intentional-differences.md).
 
 ---
 
@@ -11,9 +11,9 @@ For initial binary/container deployment and shadow-only setup, see [deployment.m
 Canary traffic splitting and shadow diffing operate independently in Nginx:
 
 ```text
-                        ┌── primary (reads, X%)  ──▶ rust_backend  (serves client)
-                        ├── primary (reads, 100-X%) ─▶ rails_backend (serves client)
-client ──▶ Nginx ───────┼── primary (writes, 100%) ──▶ rails_backend (serves client)
+                        ┌── primary (/api/*, X%)      ──▶ rust_backend  (serves client)
+                        ├── primary (/api/*, 100-X%)  ──▶ rails_backend (serves client)
+client ──▶ Nginx ───────┼── primary (/, /sidekiq)     ──▶ rails_backend (serves client)
                         │
                         └── mirror (sampled, 1%, async) ──▶ diff-sidecar
                                                               ├─▶ replays read requests to BOTH
@@ -21,56 +21,45 @@ client ──▶ Nginx ───────┼── primary (writes, 100%) ─
                                                               └─▶ skips write requests (log only)
 ```
 
-Because `diff-sidecar` replays every sampled mirrored request independently to both `rails_backend` and `rust_backend`, you can ramp live read traffic to Rust (`5% → 10% → 25% → 50% → 100%`) while keeping `1%` shadow diffing running continuously without changing `diff-sidecar`.
+Because `diff-sidecar` replays every sampled mirrored read request independently to both `rails_backend` and `rust_backend` (and automatically skips DB-writing requests so they are never executed twice), you can ramp live `/api/` traffic to Rust (`5% → 10% → 25% → 50% → 100%`) while keeping `1%` shadow diffing running continuously without changing `diff-sidecar`.
 
 ---
 
 ## 2. Pre-Cutover Checklist
 
-Before routing live client traffic to Rust, verify the following items:
+Before routing all `/api/` traffic (including writes) to Rust, verify the following items:
 
 ### 2.1 Deploy Latest `main` Image
-Ensure the Rust API deployment is running the latest `main` build, which includes:
-- `/api/v2/scripts/ckb_transactions` parity fixes
-- Mainnet CKB2019 short ACP address `code_hash` fix
-- `/api/v2/transactions/:id/raw` PG assembly + 10m Redis cache
-- `/api/v2/udt_hourly_statistics` 5m Redis cache
-- `PUT /api/v1/udts/:id` 128 KB `icon_file` size guard
+Ensure the Rust API deployment is running commit `f88abf4` or newer from `nervosnetwork/ckb-explorer-backend` (`main`), which includes:
+- Full read-only V1/V2 API parity (including `/api/v2/scripts/ckb_transactions`, Mainnet CKB2019 short ACP address `code_hash`, `/api/v2/transactions/:id/raw`, and `/api/v2/udt_hourly_statistics` caching)
+- Full parity for the remaining **2 write endpoints**:
+  - `PUT/PATCH /api/v1/udts/:id` (initial email + `published = true`, email format & `decimal` validation, xUDT read-only field guards, 10-minute verification token expiry, and 128 KB `icon_file` size guard)
+  - `PUT/PATCH /api/v1/udt_verifications/:id` (PostgreSQL `sent_at` 1-minute rate limit, `last_ip` tracking, CSPRNG 6-digit token, STARTTLS SMTP delivery, and `en`/`zh_CN` email templates)
+- Retirement of unused legacy endpoints (legacy Fiber Peers/Channels and Portfolio; see [rails-intentional-differences.md](rails-intentional-differences.md#8-removed-legacy--unused-endpoints))
 - CORS parity with Rails (`PARTNER_DOMAINS` + Vercel preview regex)
 - Graceful shutdown on `SIGTERM` / `SIGINT` for zero-downtime rolling updates
-- Clean UTC / integer / `null` formatting (see [rails-intentional-differences.md](rails-intentional-differences.md))
 
-### 2.2 Infrastructure & Capacity
+### 2.2 Infrastructure & Credentials
 - **Replicas**: Run at least **2 replicas** of `ckb-explorer-rust-api` for availability during rolling updates.
-- **Isolated Redis**: Point Rust `REDIS_URL` to a dedicated cache Redis instance (e.g., `ckb-explorer-rust-redis` with `maxmemory-policy allkeys-lru`), completely separate from the Rails Sidekiq Redis instance.
+- **Database Credentials (Read-Write Required)**: If Rust used a read-only PostgreSQL user during shadow testing, switch `DATABASE_URL` to a role with write permissions on `udts` and `udt_verifications`.
 - **Database Pool & Guardrails**: Verify `DB_MAX_CONNECTIONS` (default `10` per pod) and `DB_STATEMENT_TIMEOUT_MS` (default `15000`) fit your RDS connection budget as traffic scales up.
-- **Read-Only DB Credentials (Optional)**: During read-only canary stages, Rust only serves read traffic and can continue using a read-only PostgreSQL role if desired.
+- **Isolated Redis**: Point Rust `REDIS_URL` to a dedicated cache Redis instance (e.g., `ckb-explorer-rust-redis` with `maxmemory-policy allkeys-lru`), completely separate from the Rails Sidekiq Redis instance.
+- **SMTP Credentials**: Pass the same `SMTP_ADDRESS`, `SMTP_PORT`, `SMTP_USER`, and `SMTP_PASSWORD` environment variables used by Rails (`SMTP_FROM` defaults to `noreply-ckb-explorer@nervos.org` and `SMTP_PORT=587` uses STARTTLS automatically).
+- **CORS (`PARTNER_DOMAINS`)**: If Rails has `PARTNER_DOMAINS` configured in Kubernetes, pass the same env var to Rust pods.
+- **Rolling Restarts (`SIGTERM`)**: Rust drains in-flight requests on `SIGTERM`/`SIGINT`. Pairing this with a short Kubernetes `preStop` sleep (e.g., `5s`) ensures endpoint removal finishes before the listener closes.
 
-### 2.3 Environment Parity Notes
-- **CORS (`PARTNER_DOMAINS`)**: Rust matches Rails' `config/initializers/cors.rb` (default origins, `https://ckb-explorer-*.magickbase.vercel.app`, and comma-separated `PARTNER_DOMAINS` exact strings or `/regex/`). If Rails has `PARTNER_DOMAINS` set in Kubernetes, pass the same env var to Rust pods.
-- **Rolling Restarts (`SIGTERM`)**: Rust handles `SIGTERM`/`SIGINT` via Axum graceful shutdown to drain in-flight requests. Pairing this with a short Kubernetes `preStop` sleep (e.g., `5s`) ensures kube-proxy/Nginx endpoint removal finishes before the socket closes.
+### 2.3 Cross-Backend Write Interoperability & Testnet Smoke Test
+The two UDT write endpoints (`PUT /api/v1/udts/:id` and `PUT /api/v1/udt_verifications/:id`) store all state in the shared PostgreSQL tables (`udts` and `udt_verifications`). Even during partial cutover (e.g., 50% Rust / 50% Rails), a verification token requested through Rust can be validated by Rails and vice versa.
 
----
-
-## 3. Traffic Scope: Read-Only Canary First, Keep Writes on Rails
-
-`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. After retiring legacy Fiber Peers (`POST /api/v2/fiber/peers`) and unused Portfolio endpoints (see [rails-intentional-differences.md](rails-intentional-differences.md#8-removed-legacy--unused-endpoints)), only **2 active write endpoints** remain (both implemented with full parity in Rust, kept on Rails during Phase 1 until verified end-to-end on Testnet with SMTP credentials):
-
-| Endpoint | Purpose | Cutover Prerequisite |
-|---|---|---|
-| `PUT/PATCH /api/v1/udts/:id` | Submit or update UDT metadata (`symbol`, `description`, `icon_file`, `email`, etc.) | Verify initial submit, 10m token expiry, xUDT field guards, and 128 KB `icon_file` limit on Testnet. |
-| `PUT/PATCH /api/v1/udt_verifications/:id` | Send 6-digit email verification code for UDT updates | Configure `SMTP_ADDRESS`/`SMTP_PORT`/`SMTP_USER`/`SMTP_PASSWORD` on Rust pods and verify email delivery + 1m rate limit on Testnet. |
-
-**Routing policy for Phase 1 Canary:**
-- **Canary to Rust (`X%`)**: Read-only `GET` and `HEAD` requests under `/api/`.
-- **Optional Read-Only `POST` Canary**: The three read-only query `POST` endpoints (`POST /api/v1/transactions/query`, `POST /api/v2/das_accounts`, `POST /api/v2/bitcoin_transactions`) have already been shadow-tested by `diff-sidecar` and can be safely included in the canary split once `GET`/`HEAD` is stable.
-- **Always Route to Rails (`100%`)**: All `PUT`, `PATCH`, `DELETE` requests, any remaining mutating `POST` endpoints, and `/sidekiq`.
+Before enabling write traffic on Mainnet, smoke-test both endpoints once on **Testnet** against Rust to verify DB write permissions and live SMTP delivery:
+1. Trigger `PUT /api/v1/udt_verifications/<type_hash>` on a Testnet UDT and verify receipt of the 6-digit verification email (and that an immediate retry within 1 minute returns `400` / code `1036`).
+2. Submit `PUT /api/v1/udts/<type_hash>` with the received token and verify the update persists cleanly in PostgreSQL.
 
 ---
 
-## 4. Nginx Configuration (Canary Split + Continuous 1% Diff)
+## 3. Simplified Nginx Configuration (All `/api/` Traffic + 1% Diff)
 
-Update your existing Nginx configuration (extending the shadow setup from [deployment.md](deployment.md)) with two **independently salted** `split_clients` blocks and a `map` that restricts canary routing to safe read-only endpoints.
+With both write endpoints at full parity and all 3 read-only `POST` endpoints (`POST /api/v1/transactions/query`, `POST /api/v2/das_accounts`, `POST /api/v2/bitcoin_transactions`) already shadow-verified, Nginx needs **no method/path `map`** — a single `split_clients` block can split all `/api/` requests directly between `rust_backend` and `rails_backend`, while keeping `/` and `/sidekiq` on Rails.
 
 > **Important**: Use distinct hash keys (`"${request_id}-canary"` vs `"${request_id}-mirror"`) so the `1%` diff sample is statistically independent of the canary traffic bucket.
 
@@ -91,32 +80,19 @@ http {
         keepalive 16;
     }
 
-    # 1. Canary traffic percentage for safe read-only requests.
+    # 1. Unified canary percentage for all /api/ traffic (reads & writes).
     #    Ramp progressively: 5% -> 10% -> 25% -> 50% -> 100%
-    #    Set to 0% (or comment out the rust line) for instant rollback.
-    split_clients "${request_id}-canary" $canary_bucket {
-        5%      rust;
-        *       rails;
+    #    Remove the rust_backend line (or set to 0%) for instant rollback.
+    split_clients "${request_id}-canary" $target_backend {
+        5%      rust_backend;
+        *       rails_backend;
     }
 
     # 2. Continuous shadow diff sampling (independent hash salt).
+    #    diff-sidecar automatically skips write endpoints (log-only, never replayed).
     split_clients "${request_id}-mirror" $mirror_enabled {
         1%      1;
         *       0;
-    }
-
-    # 3. Route only verified read-only requests to Rust when selected by canary.
-    #    Keep all writes (PUT/PATCH/DELETE/mutating POST) on Rails.
-    map "$request_method:$uri:$canary_bucket" $target_backend {
-        # Canary GET/HEAD API traffic to Rust
-        ~^(GET|HEAD):/api/.*:rust$                         rust_backend;
-
-        # Optional: uncomment to include shadow-verified read-only POST endpoints
-        # ~^POST:/api/v1/transactions/query/?:rust$        rust_backend;
-        # ~^POST:/api/v2/das_accounts/?:rust$              rust_backend;
-        # ~^POST:/api/v2/bitcoin_transactions/?:rust$      rust_backend;
-
-        default                                            rails_backend;
     }
 
     server {
@@ -150,6 +126,7 @@ http {
             proxy_read_timeout 5s;
         }
 
+        # Root static files and /sidekiq UI stay on Rails until Phase 4
         location / {
             proxy_pass http://rails_backend;
             proxy_http_version 1.1;
@@ -160,13 +137,13 @@ http {
 }
 ```
 
-Validate and apply without dropping connections:
+Validate and reload without dropping connections:
 
 ```bash
 nginx -t && nginx -s reload
 ```
 
-Verify routing headers from the edge:
+Verify split distribution from the edge:
 
 ```bash
 # Run several times; ~5% should show X-Explorer-Backend: rust_backend
@@ -176,51 +153,45 @@ for i in $(seq 1 40); do
        https://<api-host>/api/v1/statistics/tip_block_number \
     | grep -i '^x-explorer-backend:'
 done | sort | uniq -c
-
-# Write endpoints must always show rails_backend
-curl -sI -X PUT -H 'Content-Type: application/vnd.api+json' \
-     -H 'Accept: application/vnd.api+json' \
-     https://<api-host>/api/v1/udt_verifications/0x00 \
-  | grep -i '^x-explorer-backend:'
 ```
 
 ---
 
-## 5. Recommended Rollout Stages & Monitoring
+## 4. Recommended Rollout Stages & Monitoring
 
-| Stage | Read Canary (`$canary_bucket`) | Shadow Diff (`$mirror_enabled`) | Minimum Soak Window |
+| Stage | `/api/` Canary (`$target_backend`) | Shadow Diff (`$mirror_enabled`) | Minimum Soak Window |
 |---|---:|---:|---|
 | Stage 1 | `5%` | `1%` | 2–4 hours |
 | Stage 2 | `10%` | `1%` | 12–24 hours |
 | Stage 3 | `25%` | `1%` | 24 hours |
 | Stage 4 | `50%` | `1%` | 24 hours |
-| Stage 5 | `100%` (reads) | `1%` | 48+ hours (before disabling shadow mirror) |
+| Stage 5 | `100%` | `1%` | 48+ hours (before disabling shadow mirror & retiring Rails `web`) |
 
 ### What to Monitor at Every Stage (OpenObserve / Kubernetes)
 1. **Rust API HTTP Access Logs (`target: "http_access"`)**:
    - `5xx` rate must remain `0%` (investigate any `status >= 500`).
    - Latency (`latency_ms`) P95 / max stays well below Rails baseline.
 2. **Rust Warnings & Errors (`level IN ('WARN', 'ERROR')`)**:
-   - Watch for `sqlx::query` slow statements (`> 1s`), DB pool timeouts, or Redis errors.
+   - Watch for `sqlx::query` slow statements (`> 1s`), DB write/pool errors, SMTP delivery errors, or Redis errors.
 3. **`diff-sidecar` Logs**:
    - `"event": "summary"` should keep `failed_rust = 0` and `timeouts_rust = 0`.
    - Any `"event": "diff"` entries outside [rails-intentional-differences.md](rails-intentional-differences.md) should be triaged before raising the canary percentage.
 4. **Upstream Health**:
    - Nginx upstream `502`/`504` counts split by `$target_backend`.
-   - PostgreSQL RDS CPU, active connections, and read IOPS.
+   - PostgreSQL RDS CPU, active connections, and IOPS.
    - `ckb-explorer-rust-redis` memory usage and eviction rate.
    - Frontend browser console / Sentry for unexpected CORS errors or client-side parsing issues.
 
 ---
 
-## 6. Instant Rollback
+## 5. Instant Rollback
 
-To immediately shift all live traffic back to Rails (while optionally preserving the 1% shadow diff):
+To immediately shift all live `/api/` traffic back to Rails (while optionally preserving the 1% shadow diff):
 
-1. Change `split_clients "${request_id}-canary" $canary_bucket` so all traffic maps to `rails`:
+1. Update `split_clients "${request_id}-canary" $target_backend` so all traffic maps to `rails_backend`:
    ```nginx
-   split_clients "${request_id}-canary" $canary_bucket {
-       *       rails;
+   split_clients "${request_id}-canary" $target_backend {
+       *       rails_backend;
    }
    ```
 2. Reload Nginx:
@@ -228,12 +199,13 @@ To immediately shift all live traffic back to Rails (while optionally preserving
    nginx -t && nginx -s reload
    ```
 
-No database rollback is required because Phase 1 canary routes only read-only endpoints to Rust.
+No database rollback is required because Rust and Rails share the exact same PostgreSQL schema and UDT verification state.
 
 ---
 
-## 7. Next Phase: Migrating Write Endpoints
+## 6. Post-100% Cutover Cleanup
 
-Once read traffic is stably running at `100%` on Rust, complete the following before routing writes to Rust:
-1. Configure `SMTP_ADDRESS`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (and optional `SMTP_FROM`) on Rust pods matching Rails.
-2. Verify both `PUT /api/v1/udts/:id` and `PUT /api/v1/udt_verifications/:id` end-to-end on Testnet (initial submit, email delivery, 1m rate limit, 10m token expiry, xUDT field protection) before removing the write-to-Rails rules in Nginx.
+Once `100%` of `/api/` traffic has soaked cleanly on Rust for 48+ hours:
+1. Disable `/_mirror` in Nginx and shut down `ckb-explorer-diff-sidecar`.
+2. Route root static files (`/`, `/robots.txt`, `/api_doc.html`, `/maintenance.json`) to `rust_backend` (leaving only `/sidekiq` on Rails if Sidekiq Web is still needed during Phase 3/4).
+3. Decommission the legacy Rails `web` (Puma) API deployment.
