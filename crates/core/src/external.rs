@@ -25,7 +25,7 @@ pub trait SsriClient: Send + Sync {
 }
 #[async_trait]
 pub trait Mailer: Send + Sync {
-    async fn send_verification(&self, to: &str, token: &str) -> Result<(), String>;
+    async fn send_verification(&self, to: &str, token: &str, locale: &str) -> Result<(), String>;
 }
 #[async_trait]
 pub trait SignatureVerifier: Send + Sync {
@@ -170,6 +170,42 @@ impl SsriClient for HttpExternal {
     }
 }
 
+/// Generate a cryptographically random 6-digit UDT verification token (`0..1_000_000`).
+pub fn generate_udt_verification_token() -> i32 {
+    const LIMIT: u32 = (u32::MAX / 1_000_000) * 1_000_000;
+    loop {
+        let b = uuid::Uuid::new_v4();
+        let n = u32::from_le_bytes([b.as_bytes()[0], b.as_bytes()[1], b.as_bytes()[2], b.as_bytes()[3]]);
+        if n < LIMIT {
+            return (n % 1_000_000) as i32;
+        }
+    }
+}
+
+/// Render UDT verification email body matching Rails `UdtVerificationMailer` templates (`en` / `zh_CN`).
+pub fn render_udt_verification_body(token: &str, locale: &str) -> String {
+    if locale == "zh_CN" {
+        format!(
+            "尊敬的 Token Info 作者，\n\n\
+             为了确保本次 Token Info 修改操作的有效性，我们为您生成了一个验证码，用于完成 Token Info 的修改操作。\n\n\
+             您的验证码是：{token}\n\n\
+             请注意，该验证码仅在接下来的10分钟内有效。请在此时间内完成 Token Info 的修改操作，并且请不要分享您的验证码给他人。如果您没有进行任何操作或者不是您的操作，请忽略此邮件。\n\n\
+             如果您有任何疑问或需要帮助，请随时联系我们的客户支持团队。谢谢您的信任和支持！\n\
+             MagicKBase 团队\n"
+        )
+    } else {
+        format!(
+            "Dear Token Info Author,\n\n\
+             To ensure the effectiveness of your Token Info modification operation, we have generated a verification code for you to complete the Token Info update.\n\n\
+             Your verification code is: {token}\n\n\
+             Please note that this verification code is only valid for the next 10 minutes. Please use it to complete your Token Info modification within this time frame and refrain from sharing your code with others. If you have not initiated any action or if this operation is not associated with you, please disregard this email.\n\n\
+             If you have any questions or require assistance, please feel free to contact our customer support team.Thank you for your trust and support!\n\n\
+             Best regards,\n\
+             The MagicKBase Team\n"
+        )
+    }
+}
+
 /// Production SMTP mailer (lettre). Falls back to no-op when SMTP_ADDRESS is unset.
 pub struct SmtpMailer {
     transport: Option<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
@@ -177,39 +213,78 @@ pub struct SmtpMailer {
 }
 impl SmtpMailer {
     pub fn from_env() -> Self {
-        let from = std::env::var("SMTP_FROM").unwrap_or_else(|_| "noreply@nervos.org".into());
-        let transport = std::env::var("SMTP_ADDRESS").ok().map(|host| {
-            let port: u16 = std::env::var("SMTP_PORT")
-                .ok()
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(587);
-            let mut builder =
-                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous(host)
-                    .port(port)
-                    .timeout(Some(std::time::Duration::from_secs(5)));
-            if let (Ok(user), Ok(pass)) =
-                (std::env::var("SMTP_USER"), std::env::var("SMTP_PASSWORD"))
-            {
-                if !user.is_empty() {
-                    builder = builder.credentials(
-                        lettre::transport::smtp::authentication::Credentials::new(user, pass),
-                    );
+        let from = std::env::var("SMTP_FROM")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "noreply-ckb-explorer@nervos.org".into());
+        let transport = std::env::var("SMTP_ADDRESS")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .and_then(|host| {
+                let port: u16 = std::env::var("SMTP_PORT")
+                    .ok()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(587);
+                let tls_mode = std::env::var("SMTP_TLS").ok().map(|s| s.to_ascii_lowercase());
+                let builder_res = match tls_mode.as_deref() {
+                    Some("none") | Some("plain") => {
+                        Ok(lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous(
+                            &host,
+                        ))
+                    }
+                    Some("tls") | Some("implicit") => {
+                        lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(&host)
+                    }
+                    Some("starttls") => {
+                        lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(&host)
+                    }
+                    _ => {
+                        if port == 465 {
+                            lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(&host)
+                        } else if port == 25 || host == "localhost" || host == "127.0.0.1" {
+                            Ok(lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous(
+                                &host,
+                            ))
+                        } else {
+                            // Match Rails `enable_starttls_auto: true` (e.g. port 587)
+                            lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(
+                                &host,
+                            )
+                        }
+                    }
+                };
+                let mut builder = match builder_res {
+                    Ok(b) => b,
+                    Err(err) => {
+                        tracing::error!(host = %host, port, error = %err, "failed to configure SMTP transport");
+                        return None;
+                    }
                 }
-            }
-            builder.build::<lettre::Tokio1Executor>()
-        });
+                .port(port)
+                .timeout(Some(std::time::Duration::from_secs(5)));
+                if let (Ok(user), Ok(pass)) =
+                    (std::env::var("SMTP_USER"), std::env::var("SMTP_PASSWORD"))
+                {
+                    if !user.is_empty() {
+                        builder = builder.credentials(
+                            lettre::transport::smtp::authentication::Credentials::new(user, pass),
+                        );
+                    }
+                }
+                Some(builder.build::<lettre::Tokio1Executor>())
+            });
         Self { transport, from }
     }
     pub fn disabled() -> Self {
         Self {
             transport: None,
-            from: "noreply@nervos.org".into(),
+            from: "noreply-ckb-explorer@nervos.org".into(),
         }
     }
 }
 #[async_trait]
 impl Mailer for SmtpMailer {
-    async fn send_verification(&self, to: &str, token: &str) -> Result<(), String> {
+    async fn send_verification(&self, to: &str, token: &str, locale: &str) -> Result<(), String> {
         use lettre::message::Mailbox;
         use lettre::{AsyncTransport, Message};
         let Some(transport) = &self.transport else {
@@ -222,9 +297,11 @@ impl Mailer for SmtpMailer {
         let to_addr: Mailbox = to
             .parse()
             .map_err(|e: lettre::address::AddressError| e.to_string())?;
-        let msg = Message::builder().from(from).to(to_addr)
-            .subject("CKB Explorer UDT verification token")
-            .body(format!("Your UDT verification token is: {token}\nThis message expires soon. If you did not request it, ignore this email.\n"))
+        let msg = Message::builder()
+            .from(from)
+            .to(to_addr)
+            .subject("Token Info Verification")
+            .body(render_udt_verification_body(token, locale))
             .map_err(|e| e.to_string())?;
         transport.send(msg).await.map_err(|e| e.to_string())?;
         Ok(())
@@ -233,7 +310,7 @@ impl Mailer for SmtpMailer {
 pub struct NullMailer;
 #[async_trait]
 impl Mailer for NullMailer {
-    async fn send_verification(&self, _to: &str, _t: &str) -> Result<(), String> {
+    async fn send_verification(&self, _to: &str, _t: &str, _locale: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -625,5 +702,19 @@ mod tests {
             hex::encode(&args),
             "ab81cda3d1aa3f3aedf95d1ef8c3fce037f19dfd"
         );
+    }
+
+    #[test]
+    fn generates_6digit_token_and_renders_localized_email() {
+        for _ in 0..32 {
+            let t = generate_udt_verification_token();
+            assert!((0..1_000_000).contains(&t));
+        }
+        let en = render_udt_verification_body("012345", "en");
+        assert!(en.contains("Your verification code is: 012345"));
+        assert!(en.contains("next 10 minutes"));
+        let zh = render_udt_verification_body("012345", "zh_CN");
+        assert!(zh.contains("您的验证码是：012345"));
+        assert!(zh.contains("10分钟内有效"));
     }
 }

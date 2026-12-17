@@ -189,3 +189,289 @@ async fn pg_address_udt_cells() {
     let v = j(r).await;
     assert_eq!(v["data"]["type"], "block");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL with seeded PG"]
+async fn pg_udt_write_and_verification_flow() {
+    use ckb_explorer_core::external::Mailer;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TestMailer {
+        sent: Mutex<Vec<(String, String, String)>>,
+    }
+    #[async_trait::async_trait]
+    impl Mailer for TestMailer {
+        async fn send_verification(&self, to: &str, token: &str, locale: &str) -> Result<(), String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((to.to_string(), token.to_string(), locale.to_string()));
+            Ok(())
+        }
+    }
+
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL not set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("pg connect");
+    let mailer = Arc::new(TestMailer::default());
+    let mut state = AppState::for_tests(Some(pool.clone()));
+    state.mailer = mailer.clone();
+    let app = build_router(state);
+
+    let sudt_th = "0x9999999999999999999999999999999999999999999999999999999999999999";
+    let xudt_th = "0x8888888888888888888888888888888888888888888888888888888888888888";
+
+    // Clean any leftover test rows from a prior interrupted run
+    let _ = sqlx::query("DELETE FROM udt_verifications WHERE udt_id IN (SELECT id FROM udts WHERE type_hash IN ($1, $2))")
+        .bind(sudt_th)
+        .bind(xudt_th)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM udts WHERE type_hash IN ($1, $2)")
+        .bind(sudt_th)
+        .bind(xudt_th)
+        .execute(&pool)
+        .await;
+
+    // Seed an unpublished sUDT without email (udt_type = 0) and an xUDT without email (udt_type = 5)
+    let sudt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO udts (code_hash, hash_type, args, type_hash, udt_type, published, total_amount, created_at, updated_at) \
+         VALUES ('\\x01', 'type', '0x01', $1, 0, false, 0, now(), now()) RETURNING id",
+    )
+    .bind(sudt_th)
+    .fetch_one(&pool)
+    .await
+    .expect("insert sudt");
+
+    let xudt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO udts (code_hash, hash_type, args, type_hash, symbol, full_name, decimal, udt_type, published, total_amount, created_at, updated_at) \
+         VALUES ('\\x02', 'type', '0x02', $1, 'ORIG', 'Original XUDT', 8, 5, true, 0, now(), now()) RETURNING id",
+    )
+    .bind(xudt_th)
+    .fetch_one(&pool)
+    .await
+    .expect("insert xudt");
+
+    let put_v1 = |uri: &str, body: &str, xff: Option<&str>| {
+        let mut b = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/vnd.api+json")
+            .header("accept", "application/vnd.api+json");
+        if let Some(ip) = xff {
+            b = b.header("x-forwarded-for", ip);
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    };
+
+    // 1. First submit: blank email -> 400 / 1030
+    let r = app
+        .clone()
+        .oneshot(put_v1(&format!("/api/v1/udts/{sudt_th}"), r#"{"symbol":"GWK"}"#, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(j(r).await[0]["code"], 1030);
+
+    // 2. First submit: invalid email -> 400 / 1030
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{sudt_th}"),
+            r#"{"symbol":"GWK","email":"not-an-email"}"#,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let v = j(r).await;
+    assert_eq!(v[0]["code"], 1030);
+    assert!(v[0]["detail"].as_str().unwrap().contains("Not a valid email"));
+
+    // 3. Send verification before email is set -> 400 / 1033
+    let r = app
+        .clone()
+        .oneshot(put_v1(&format!("/api/v1/udt_verifications/{sudt_th}"), "", None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(j(r).await[0]["code"], 1033);
+
+    // 4. Valid first-time sUDT submit persists email + published=true + fields
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{sudt_th}"),
+            r#"{"symbol":"GWK","full_name":"Godwoken","decimal":"8","description":"v1","operator_website":"https://gwk.test","icon_file":"https://img.test/a.png","email":"author@gwk.test"}"#,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let row: (String, String, i32, bool, String) = sqlx::query_as(
+        "SELECT symbol, full_name, decimal, published, email FROM udts WHERE id = $1",
+    )
+    .bind(sudt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("GWK".into(), "Godwoken".into(), 8, true, "author@gwk.test".into()));
+
+    // 5. Subsequent update before verification record exists -> 404 / 1032
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{sudt_th}"),
+            r#"{"description":"v2","token":"123456"}"#,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(j(r).await[0]["code"], 1032);
+
+    // 6. Send verification code (zh_CN + X-Forwarded-For) -> 200 "ok", persists sent_at & last_ip
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udt_verifications/{sudt_th}?locale=zh_CN"),
+            "",
+            Some("203.0.113.55, 10.0.0.1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let sent = mailer.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "author@gwk.test");
+    assert_eq!(sent[0].1.len(), 6);
+    assert_eq!(sent[0].2, "zh_CN");
+    let token = sent[0].1.clone();
+    let stored_ip: Option<String> = sqlx::query_scalar(
+        "SELECT host(last_ip) FROM udt_verifications WHERE udt_id = $1",
+    )
+    .bind(sudt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_ip.as_deref(), Some("203.0.113.55"));
+
+    // 7. Immediate re-send within 1 minute -> 400 / 1036
+    let r = app
+        .clone()
+        .oneshot(put_v1(&format!("/api/v1/udt_verifications/{sudt_th}"), "", None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(j(r).await[0]["code"], 1036);
+
+    // 8. Missing token -> 400 / 1037
+    let r = app
+        .clone()
+        .oneshot(put_v1(&format!("/api/v1/udts/{sudt_th}"), r#"{"description":"v2"}"#, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(j(r).await[0]["code"], 1037);
+
+    // 9. Wrong token -> 400 / 1035
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{sudt_th}"),
+            r#"{"description":"v2","token":"000000999"}"#,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(j(r).await[0]["code"], 1035);
+
+    // 10. Expired token (>10m old) -> 400 / 1034
+    sqlx::query("UPDATE udt_verifications SET sent_at = now() - interval '11 minutes' WHERE udt_id = $1")
+        .bind(sudt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{sudt_th}"),
+            &format!(r#"{{"description":"v2","token":"{token}"}}"#),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(j(r).await[0]["code"], 1034);
+
+    // 11. Refresh sent_at within 10m -> valid token updates fields WITHOUT overwriting email
+    sqlx::query("UPDATE udt_verifications SET sent_at = now() WHERE udt_id = $1")
+        .bind(sudt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{sudt_th}"),
+            &format!(r#"{{"description":"v2","email":"hijack@evil.test","token":"{token}"}}"#),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let (desc, email): (String, String) =
+        sqlx::query_as("SELECT description, email FROM udts WHERE id = $1")
+            .bind(sudt_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(desc, "v2");
+    assert_eq!(email, "author@gwk.test");
+
+    // 12. xUDT update must NOT overwrite symbol, full_name, or decimal
+    let r = app
+        .clone()
+        .oneshot(put_v1(
+            &format!("/api/v1/udts/{xudt_th}"),
+            r#"{"symbol":"HACK","full_name":"Hacked","decimal":18,"description":"xudt desc","operator_website":"https://x.test","email":"x@test.com"}"#,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let xrow: (String, String, i32, String, String) = sqlx::query_as(
+        "SELECT symbol, full_name, decimal, description, email FROM udts WHERE id = $1",
+    )
+    .bind(xudt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        xrow,
+        (
+            "ORIG".into(),
+            "Original XUDT".into(),
+            8,
+            "xudt desc".into(),
+            "x@test.com".into()
+        )
+    );
+
+    // Cleanup temporary rows
+    let _ = sqlx::query("DELETE FROM udt_verifications WHERE udt_id IN ($1, $2)")
+        .bind(sudt_id)
+        .bind(xudt_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM udts WHERE id IN ($1, $2)")
+        .bind(sudt_id)
+        .bind(xudt_id)
+        .execute(&pool)
+        .await;
+}

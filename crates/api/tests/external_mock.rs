@@ -14,15 +14,15 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Default)]
 struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
+    sent: Mutex<Vec<(String, String, String)>>,
 }
 #[async_trait::async_trait]
 impl Mailer for CapturingMailer {
-    async fn send_verification(&self, to: &str, token: &str) -> Result<(), String> {
+    async fn send_verification(&self, to: &str, token: &str, locale: &str) -> Result<(), String> {
         self.sent
             .lock()
             .unwrap()
-            .push((to.to_string(), token.to_string()));
+            .push((to.to_string(), token.to_string(), locale.to_string()));
         Ok(())
     }
 }
@@ -169,12 +169,16 @@ async fn external_clients_via_mock_servers() {
     // SMTP capturing mailer receives verification mail
     state
         .mailer
-        .send_verification("owner@example.com", "tok123")
+        .send_verification("owner@example.com", "tok123", "en")
         .await
         .unwrap();
     let sent = mailer.sent.lock().unwrap().clone();
     assert_eq!(
         sent,
-        vec![("owner@example.com".to_string(), "tok123".to_string())]
+        vec![(
+            "owner@example.com".to_string(),
+            "tok123".to_string(),
+            "en".to_string()
+        )]
     );
 }

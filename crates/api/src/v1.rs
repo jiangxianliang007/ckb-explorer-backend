@@ -4,6 +4,7 @@ use crate::shaping::*;
 use crate::state::AppState;
 use axum::{
     extract::{Path, Query, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Router,
@@ -5135,80 +5136,143 @@ async fn udt_update(
     let Some(row) = row else {
         return udt_err();
     };
+    let udt_id: i64 = get_str(&row, "id").parse().unwrap_or(-1);
+    let udt_type = enum_name("udt_type", row.get("udt_type").unwrap_or(&Value::Null))
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let is_xudt = matches!(udt_type.as_str(), "xudt" | "xudt_compatible");
+
     let has_email = !get_str(&row, "email").is_empty();
-    let token = body.get("token").and_then(|v| v.as_str());
+    let mut new_email: Option<String> = None;
+
     if has_email {
-        if token.is_none() {
-            return e(1037, "Token is required when you update udt info", "", 400);
-        }
-        let ver = one_sql(
+        let ver = one_bound(
             &s,
-            &format!(
-                "SELECT * FROM udt_verifications WHERE udt_id = {} LIMIT 1",
-                get_str(&row, "id")
-            ),
+            "SELECT id, token, (sent_at IS NULL OR sent_at + interval '10 minutes' < now()) AS expired \
+             FROM udt_verifications WHERE udt_id = $1 ORDER BY id DESC LIMIT 1",
+            &[int(udt_id)],
         )
         .await;
-        match ver {
-            None => {
-                return e(
-                    1032,
-                    "UDT Verification Not Found",
-                    "No UDT verification records found by given type hash",
-                    404,
-                )
-            }
-            Some(v) => {
-                if get_str(&v, "token") != token.unwrap_or("") {
-                    return e(1035, "Token is not matched", "", 400);
-                }
-            }
+        let Some(v) = ver else {
+            return e(
+                1032,
+                "UDT Verification Not Found",
+                "No UDT verification records found by given type hash",
+                404,
+            );
+        };
+        let raw_token = extract_udt_token(&body);
+        let Some(tok_str) = raw_token else {
+            return e(1037, "Token is required when you update udt info", "", 400);
+        };
+        let expired = v.get("expired").and_then(|x| x.as_bool()).unwrap_or(true);
+        if expired {
+            return e(1034, "Token has expired", "", 400);
         }
-    } else if body
-        .get("email")
-        .and_then(|v| v.as_str())
-        .map(|x| x.is_empty())
-        .unwrap_or(true)
-    {
-        return e(
-            1030,
-            "UDT info parameters invalid",
-            "Email can't be blank",
-            400,
-        );
+        let expected_token = get_i64(&v, "token");
+        match parse_udt_token(&tok_str) {
+            Some(submitted) if submitted == expected_token => {}
+            _ => return e(1035, "Token is not matched", "", 400),
+        }
+    } else {
+        let email = body
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if email.is_empty() {
+            return e(
+                1030,
+                "UDT info parameters invalid",
+                "Email can't be blank",
+                400,
+            );
+        }
+        if !is_valid_udt_email(email) {
+            return e(
+                1030,
+                "UDT info parameters invalid",
+                "Validation failed: Email Not a valid email",
+                400,
+            );
+        }
+        new_email = Some(email.to_string());
     }
+
+    let parsed_decimal = if !is_xudt {
+        match parse_udt_decimal(body.get("decimal")) {
+            Ok(d) => d,
+            Err(msg) => return e(1030, "UDT info parameters invalid", msg, 400),
+        }
+    } else {
+        None
+    };
+
     if let Err(msg) = validate_udt_icon_file_size(
         body.get("icon_file").and_then(|v| v.as_str()),
         &get_str(&row, "icon_file"),
     ) {
         return e(1030, "UDT info parameters invalid", msg, 400);
     }
+
     if let Some(p) = &s.pool {
-        for (col, key) in [
-            ("symbol", "symbol"),
-            ("full_name", "full_name"),
-            ("decimal", "decimal"),
-            ("description", "description"),
-            ("operator_website", "operator_website"),
-            ("icon_file", "icon_file"),
-        ] {
-            if let Some(v) = body.get(key) {
-                let rid: i64 = get_str(&row, "id").parse().unwrap_or(-1);
-                let q = format!("UPDATE udts SET {col} = $1 WHERE id = $2");
-                let _ = match v {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new("UPDATE udts SET ");
+        let mut sep = qb.separated(", ");
+
+        for col in ["description", "operator_website", "icon_file"] {
+            if let Some(v) = body.get(col) {
+                match v {
                     Value::String(st) => {
-                        sqlx::query(&q).bind(st.clone()).bind(rid).execute(p).await
+                        sep.push(format!("{col} = "));
+                        sep.push_bind_unseparated(st.clone());
                     }
-                    Value::Number(n) => {
-                        sqlx::query(&q)
-                            .bind(n.as_i64().unwrap_or(0))
-                            .bind(rid)
-                            .execute(p)
-                            .await
+                    Value::Null => {
+                        sep.push(format!("{col} = NULL"));
                     }
-                    _ => continue,
-                };
+                    _ => {}
+                }
             }
+        }
+
+        if !is_xudt {
+            for col in ["symbol", "full_name"] {
+                if let Some(v) = body.get(col) {
+                    match v {
+                        Value::String(st) => {
+                            sep.push(format!("{col} = "));
+                            sep.push_bind_unseparated(st.clone());
+                        }
+                        Value::Null => {
+                            sep.push(format!("{col} = NULL"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(dec) = parsed_decimal {
+                sep.push("decimal = ");
+                sep.push_bind_unseparated(dec);
+            }
+            sep.push("published = true");
+        }
+
+        if let Some(em) = new_email {
+            sep.push("email = ");
+            sep.push_bind_unseparated(em);
+        }
+
+        sep.push("updated_at = now()");
+        qb.push(" WHERE id = ");
+        qb.push_bind(udt_id);
+
+        if let Err(err) = qb.build().execute(p).await {
+            tracing::error!(udt_id, error = %err, "failed to update udts row");
+            return e(
+                1030,
+                "UDT info parameters invalid",
+                "Failed to persist UDT info",
+                500,
+            );
         }
     }
     json(Value::String("ok".into()))
@@ -5454,6 +5518,8 @@ async fn udt_verification_update(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<Q>,
+    headers: HeaderMap,
+    body_bytes: axum::body::Bytes,
 ) -> Response {
     let hex = id.strip_prefix("0x").unwrap_or(&id);
     let udt = one_bound(
@@ -5469,15 +5535,76 @@ async fn udt_verification_update(
     if email.is_empty() {
         return e(1033, "UDT has no contact email", "", 400);
     }
-    let token_num: i64 = ((chrono::Utc::now().timestamp_subsec_nanos() as i64).abs() % 1_000_000)
-        .rem_euclid(1_000_000);
-    let token = format!("{token_num:06}");
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+    let locale = if q.get("locale").map(|s| s.as_str()) == Some("zh_CN")
+        || body.get("locale").and_then(|v| v.as_str()) == Some("zh_CN")
+    {
+        "zh_CN"
+    } else {
+        "en"
+    };
+    let client_ip = extract_client_ip(&headers);
+    let token_num = ckb_explorer_core::external::generate_udt_verification_token();
+    let token_str = format!("{token_num:06}");
+
     if let Some(p) = &s.pool {
         let uid: i64 = get_str(&udt, "id").parse().unwrap_or(-1);
-        let _ = sqlx::query("INSERT INTO udt_verifications (udt_id, token, created_at, updated_at) VALUES ($1, $2, now(), now()) ON CONFLICT (udt_id) DO UPDATE SET token = EXCLUDED.token, updated_at = now()").bind(uid).bind(token_num).execute(p).await;
+        let existing = one_bound(
+            &s,
+            "SELECT id, (sent_at IS NOT NULL AND sent_at + interval '1 minute' > now()) AS too_frequent \
+             FROM udt_verifications WHERE udt_id = $1 ORDER BY id DESC LIMIT 1",
+            &[int(uid)],
+        )
+        .await;
+        if let Some(ex) = existing {
+            if ex
+                .get("too_frequent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return e(1036, "Token sent too frequently", "", 400);
+            }
+            let vid: i64 = get_str(&ex, "id").parse().unwrap_or(-1);
+            if let Err(err) = sqlx::query(
+                "UPDATE udt_verifications SET token = $1, sent_at = now(), last_ip = $2::inet, updated_at = now() WHERE id = $3",
+            )
+            .bind(token_num)
+            .bind(client_ip.as_deref())
+            .bind(vid)
+            .execute(p)
+            .await
+            {
+                tracing::error!(udt_id = uid, error = %err, "failed to update udt_verifications row");
+                return e(
+                    1031,
+                    "UDT verification invalid",
+                    "Failed to persist verification token",
+                    500,
+                );
+            }
+        } else if let Err(err) = sqlx::query(
+            "INSERT INTO udt_verifications (udt_id, token, sent_at, last_ip, created_at, updated_at) \
+             VALUES ($1, $2, now(), $3::inet, now(), now())",
+        )
+        .bind(uid)
+        .bind(token_num)
+        .bind(client_ip.as_deref())
+        .execute(p)
+        .await
+        {
+            tracing::error!(udt_id = uid, error = %err, "failed to insert udt_verifications row");
+            return e(
+                1031,
+                "UDT verification invalid",
+                "Failed to persist verification token",
+                500,
+            );
+        }
     }
-    let _ = q;
-    let _ = s.mailer.send_verification(&email, &token).await;
+
+    if let Err(err) = s.mailer.send_verification(&email, &token_str, locale).await {
+        tracing::error!(email = %email, locale, error = %err, "failed to deliver UDT verification email");
+    }
     json(Value::String("ok".into()))
 }
 async fn contract_txs_csv(State(s): State<AppState>) -> Response {
@@ -5729,12 +5856,93 @@ fn validate_udt_icon_file_size(
     Ok(())
 }
 
+/// Match Rails `Udt` email validation: `/\A(.+)@(.+)\z/`.
+fn is_valid_udt_email(email: &str) -> bool {
+    if email.contains('\n') || email.contains('\r') {
+        return false;
+    }
+    match email.split_once('@') {
+        Some((local, domain)) => !local.is_empty() && !domain.is_empty(),
+        None => false,
+    }
+}
+
+fn extract_udt_token(body: &Value) -> Option<String> {
+    match body.get("token") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_udt_token(tok: &str) -> Option<i64> {
+    if tok.is_empty() || !tok.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    tok.parse::<i64>().ok()
+}
+
+/// Match Rails `Udt` decimal validation: `0 <= decimal <= 39`, allow nil/empty.
+fn parse_udt_decimal(val: Option<&Value>) -> Result<Option<i32>, &'static str> {
+    let err_msg = "Validation failed: Decimal must be an integer between 0 and 39";
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let d = n.as_i64().ok_or(err_msg)?;
+            if (0..=39).contains(&d) {
+                Ok(Some(d as i32))
+            } else {
+                Err(err_msg)
+            }
+        }
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            let d = t.parse::<i64>().map_err(|_| err_msg)?;
+            if (0..=39).contains(&d) {
+                Ok(Some(d as i32))
+            } else {
+                Err(err_msg)
+            }
+        }
+        _ => Err(err_msg),
+    }
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> Option<String> {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim) {
+            if let Ok(ip) = first.parse::<std::net::IpAddr>() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if let Ok(ip) = xri.trim().parse::<std::net::IpAddr>() {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        dao_estimated_apc, decimal_diff_str, shannons_to_ckb_str, validate_udt_icon_file_size,
+        dao_estimated_apc, decimal_diff_str, extract_client_ip, is_valid_udt_email,
+        parse_udt_decimal, parse_udt_token, shannons_to_ckb_str, validate_udt_icon_file_size,
         MAX_UDT_ICON_FILE_BYTES,
     };
+    use axum::http::{HeaderMap, HeaderValue};
+    use serde_json::json;
 
     #[test]
     fn computes_dao_apc_and_market_data_formatting() {
@@ -5768,5 +5976,39 @@ mod tests {
         assert!(validate_udt_icon_file_size(Some(&legacy_large), &legacy_large).is_ok());
         assert!(validate_udt_icon_file_size(None, &legacy_large).is_ok());
         assert!(validate_udt_icon_file_size(Some(&too_large), &legacy_large).is_err());
+    }
+
+    #[test]
+    fn validates_udt_email_decimal_token_and_client_ip() {
+        assert!(is_valid_udt_email("owner@example.com"));
+        assert!(!is_valid_udt_email("invalid"));
+        assert!(!is_valid_udt_email("@example.com"));
+        assert!(!is_valid_udt_email("owner@"));
+        assert!(!is_valid_udt_email("a@b\nc"));
+
+        assert_eq!(parse_udt_decimal(None), Ok(None));
+        assert_eq!(parse_udt_decimal(Some(&json!(""))), Ok(None));
+        assert_eq!(parse_udt_decimal(Some(&json!("8"))), Ok(Some(8)));
+        assert_eq!(parse_udt_decimal(Some(&json!(39))), Ok(Some(39)));
+        assert!(parse_udt_decimal(Some(&json!(40))).is_err());
+        assert!(parse_udt_decimal(Some(&json!(-1))).is_err());
+        assert!(parse_udt_decimal(Some(&json!("abc"))).is_err());
+
+        assert_eq!(parse_udt_token("001234"), Some(1234));
+        assert_eq!(parse_udt_token("123456"), Some(123456));
+        assert_eq!(parse_udt_token("12a456"), None);
+        assert_eq!(parse_udt_token(""), None);
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
+        );
+        assert_eq!(extract_client_ip(&h), Some("203.0.113.10".to_string()));
+        h.clear();
+        h.insert("x-real-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(extract_client_ip(&h), Some("198.51.100.7".to_string()));
+        h.insert("x-real-ip", HeaderValue::from_static("not-an-ip"));
+        assert_eq!(extract_client_ip(&h), None);
     }
 }

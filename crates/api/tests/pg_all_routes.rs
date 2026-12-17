@@ -17,15 +17,15 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Default)]
 struct CapturingMailer {
-    sent: Mutex<Vec<(String, String)>>,
+    sent: Mutex<Vec<(String, String, String)>>,
 }
 #[async_trait::async_trait]
 impl Mailer for CapturingMailer {
-    async fn send_verification(&self, to: &str, token: &str) -> Result<(), String> {
+    async fn send_verification(&self, to: &str, token: &str, locale: &str) -> Result<(), String> {
         self.sent
             .lock()
             .unwrap()
-            .push((to.to_string(), token.to_string()));
+            .push((to.to_string(), token.to_string(), locale.to_string()));
         Ok(())
     }
 }
@@ -160,6 +160,11 @@ async fn all_routes_against_seeded_pg() {
     let ssri_server = rpc_server(json!("0x54657374546f6b656e")).await;
     let ckb_server = rpc_server(json!({"version":"0.110.0","node_id":"QmMock","addresses":["127.0.0.1:8115"],"active":true})).await;
 
+    let _ = sqlx::query(
+        "UPDATE udt_verifications SET token = 123456, sent_at = now() - interval '2 minutes' WHERE id = 1",
+    )
+    .execute(&pool)
+    .await;
     let mailer = Arc::new(CapturingMailer::default());
     let mut state = AppState::for_tests(Some(pool));
     state.das = Arc::new(HttpExternal::with_url(das_server.uri()));

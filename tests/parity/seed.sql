@@ -43,7 +43,7 @@ INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES (1, 1);
 INSERT INTO address_udt_transactions (ckb_transaction_id, address_id) VALUES (1, 1);
 INSERT INTO udt_accounts (id, udt_type, full_name, symbol, decimal, amount, published, code_hash, type_hash, address_id, udt_id, created_at, updated_at)
 VALUES (1, 0, 'Test Token', 'TT', 8, 1000000, true, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), '0x1111111111111111111111111111111111111111111111111111111111111111', 1, 1, now(), now());
-INSERT INTO udt_verifications (id, udt_id, token, created_at, updated_at) VALUES (1, 1, 123456, now(), now());
+INSERT INTO udt_verifications (id, udt_id, token, sent_at, created_at, updated_at) VALUES (1, 1, 123456, now() - interval '2 minutes', now(), now());
 INSERT INTO udt_hourly_statistics (id, udt_id, ckb_transactions_count, amount, holders_count, created_at, updated_at) VALUES (1, 1, 1, 100, 1, now(), now());
 INSERT INTO udt_holder_allocations (id, udt_id, btc_holder_count, ckb_holder_count, created_at, updated_at) VALUES (1, 1, 0, 1, now(), now());
 INSERT INTO omiga_inscription_infos (id, code_hash, hash_type, args, decimal, name, symbol, udt_hash, mint_status, udt_id, created_at, updated_at)

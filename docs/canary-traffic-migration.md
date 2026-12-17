@@ -54,12 +54,12 @@ Ensure the Rust API deployment is running the latest `main` build, which include
 
 ## 3. Traffic Scope: Read-Only Canary First, Keep Writes on Rails
 
-`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. After retiring legacy Fiber Peers (`POST /api/v2/fiber/peers`) and unused Portfolio endpoints (see [rails-intentional-differences.md](rails-intentional-differences.md#8-removed-legacy--unused-endpoints)), only **2 active write endpoints** remain and must stay on Rails for Phase 1:
+`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. After retiring legacy Fiber Peers (`POST /api/v2/fiber/peers`) and unused Portfolio endpoints (see [rails-intentional-differences.md](rails-intentional-differences.md#8-removed-legacy--unused-endpoints)), only **2 active write endpoints** remain (both implemented with full parity in Rust, kept on Rails during Phase 1 until verified end-to-end on Testnet with SMTP credentials):
 
-| Endpoint | Purpose | Why It Must Stay on Rails for Now |
+| Endpoint | Purpose | Cutover Prerequisite |
 |---|---|---|
-| `PUT/PATCH /api/v1/udts/:id` | Submit or update UDT metadata (`symbol`, `description`, `icon_file`, `email`, etc.) | Rust does not yet persist `email`/`published` on initial submit, enforce xUDT read-only fields, validate email format, or check 10-minute verification token expiry. |
-| `PUT/PATCH /api/v1/udt_verifications/:id` | Send 6-digit email verification code for UDT updates | Rust does not yet persist `sent_at`/`last_ip`, enforce 1-minute rate limiting, or support localized email templates; requires SMTP credentials on Rust pods. |
+| `PUT/PATCH /api/v1/udts/:id` | Submit or update UDT metadata (`symbol`, `description`, `icon_file`, `email`, etc.) | Verify initial submit, 10m token expiry, xUDT field guards, and 128 KB `icon_file` limit on Testnet. |
+| `PUT/PATCH /api/v1/udt_verifications/:id` | Send 6-digit email verification code for UDT updates | Configure `SMTP_ADDRESS`/`SMTP_PORT`/`SMTP_USER`/`SMTP_PASSWORD` on Rust pods and verify email delivery + 1m rate limit on Testnet. |
 
 **Routing policy for Phase 1 Canary:**
 - **Canary to Rust (`X%`)**: Read-only `GET` and `HEAD` requests under `/api/`.
@@ -235,5 +235,5 @@ No database rollback is required because Phase 1 canary routes only read-only en
 ## 7. Next Phase: Migrating Write Endpoints
 
 Once read traffic is stably running at `100%` on Rust, complete the following before routing writes to Rust:
-1. Close the remaining parity gaps on `PUT /api/v1/udts/:id` and `PUT /api/v1/udt_verifications/:id`, and configure SMTP credentials on Rust pods.
-2. Test both UDT write endpoints directly against Rust on Testnet before removing the write-to-Rails rules in Nginx.
+1. Configure `SMTP_ADDRESS`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD` (and optional `SMTP_FROM`) on Rust pods matching Rails.
+2. Verify both `PUT /api/v1/udts/:id` and `PUT /api/v1/udt_verifications/:id` end-to-end on Testnet (initial submit, email delivery, 1m rate limit, 10m token expiry, xUDT field protection) before removing the write-to-Rails rules in Nginx.
