@@ -407,9 +407,6 @@ async fn all_routes_against_seeded_pg() {
         "/api/v2/udt_hourly_statistics/1".into(),
         "/api/v2/rgb_assets_statistics?page=1&page_size=10".into(),
         format!("/api/v2/rgb_top_holders/{TYPE_HASH}"),
-        "/api/v2/fiber/peers?page=1&page_size=10".into(),
-        "/api/v2/fiber/peers/peer-seed-1".into(),
-        "/api/v2/fiber/channels/channel-seed-1".into(),
         "/api/v2/fiber/graph_nodes?page=1&page_size=10".into(),
         "/api/v2/fiber/graph_nodes/node-seed-1".into(),
         "/api/v2/fiber/graph_nodes/addresses".into(),
@@ -474,7 +471,7 @@ async fn all_routes_against_seeded_pg() {
             ),
         )
         .await;
-        check("POST fiber peers", s, StatusCode::NO_CONTENT, &body);
+        check("POST fiber peers removed", s, StatusCode::NOT_FOUND, &body);
     }
     // Portfolio (JWT)
     for uri in [

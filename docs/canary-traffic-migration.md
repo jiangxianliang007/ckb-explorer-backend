@@ -54,7 +54,7 @@ Ensure the Rust API deployment is running the latest `main` build, which include
 
 ## 3. Traffic Scope: Read-Only Canary First, Keep Writes on Rails
 
-`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. Consequently, the **6 write endpoints** have not been validated under live shadow traffic and still have parity gaps in Rust:
+`diff-sidecar` intentionally skips all DB-writing endpoints (`write_skipped`) so mirroring cannot trigger duplicate writes or verification emails. Consequently, the **5 write endpoints** have not been validated under live shadow traffic and still have parity gaps in Rust:
 
 | Endpoint | Purpose | Why It Must Stay on Rails for Now |
 |---|---|---|
@@ -63,7 +63,6 @@ Ensure the Rust API deployment is running the latest `main` build, which include
 | `POST /api/v2/portfolio/sessions` | Wallet signature sign-in and JWT issuance | Rust does not yet forward `pub_key` or check address network mode; requires identical `SECRET_KEY_BASE` with Rails to share JWTs. |
 | `PUT/PATCH /api/v2/portfolio/user` | Update Portfolio user display name | Requires identical `SECRET_KEY_BASE` with Rails; keep grouped with Portfolio writes. |
 | `POST /api/v2/portfolio/addresses` | Bind watched addresses to a Portfolio user | Rust skips unknown addresses instead of `find_or_create_by_address_hash` like Rails. |
-| `POST /api/v2/fiber/peers` | Register a Fiber peer after probing its RPC | Rust writes `fiber_peers` but does not enqueue Sidekiq's `FiberDetectWorker`. |
 
 **Routing policy for Phase 1 Canary:**
 - **Canary to Rust (`X%`)**: Read-only `GET` and `HEAD` requests under `/api/` (excluding `/api/v2/portfolio/` unless `SECRET_KEY_BASE` is confirmed identical between Rails and Rust).
@@ -244,5 +243,4 @@ No database rollback is required because Phase 1 canary routes only read-only en
 Once read traffic is stably running at `100%` on Rust, complete the following before routing writes to Rust:
 1. Close the remaining parity gaps on `PUT /api/v1/udts/:id` and `PUT /api/v1/udt_verifications/:id`, and configure SMTP credentials on Rust pods.
 2. Share `SECRET_KEY_BASE` between Rails and Rust, complete `pub_key` and `find_or_create_by_address_hash` parity on Portfolio endpoints, and verify end-to-end on Testnet.
-3. Implement `FiberDetectWorker` scheduling (Phase 4) or Sidekiq enqueue compatibility for `POST /api/v2/fiber/peers`.
-4. Test all 6 write endpoints directly against Rust on Testnet before removing the write-to-Rails rules in Nginx.
+3. Test all 5 write endpoints directly against Rust on Testnet before removing the write-to-Rails rules in Nginx.

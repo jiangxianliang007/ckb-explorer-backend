@@ -415,11 +415,21 @@ async fn v2_portfolio_jwt_flow_no_db() {
 #[tokio::test]
 async fn v2_fiber_and_das_and_csv() {
     let r = app()
-        .oneshot(plain("GET", "/api/v2/fiber/peers/missing"))
+        .oneshot(plain("GET", "/api/v2/fiber/graph_nodes/missing"))
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    assert_eq!(body_json(r).await[0]["code"], 2011);
+    assert_eq!(body_json(r).await[0]["code"], 2013);
+    // Legacy Fiber peers/channels routes are removed
+    for (m, u) in [
+        ("GET", "/api/v2/fiber/peers"),
+        ("POST", "/api/v2/fiber/peers"),
+        ("GET", "/api/v2/fiber/peers/missing"),
+        ("GET", "/api/v2/fiber/channels/missing"),
+    ] {
+        let r = app().oneshot(plain(m, u)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{m} {u}");
+    }
     let req = Request::builder()
         .method("POST")
         .uri("/api/v2/das_accounts")

@@ -10,7 +10,7 @@ GET /api/v2/pending_transactions/count
 GET /api/v2/scripts?page=1&page_size=10
 GET /api/v2/dao_events?page=1&page_size=10
 GET /api/v2/rgb_transactions?page=1&page_size=10
-GET /api/v2/fiber/peers
+GET /api/v2/fiber/graph_nodes
 GET /api/v2/fiber/graph_nodes
 GET /api/v2/nft/transfers/download_csv
 GET /api/v2/statistics/transaction_fees

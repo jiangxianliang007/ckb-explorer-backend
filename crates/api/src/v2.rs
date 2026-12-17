@@ -9,7 +9,6 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use ckb_explorer_core::external::RpcClient as _;
 use serde_json::{Map, Value};
 
 fn e2(code: i64, title: &str, detail: &str, status: u16) -> Response {
@@ -200,33 +199,6 @@ fn pickv(m: &Map<String, Value>, keys: &[&str]) -> Value {
     for k in keys {
         o.insert((*k).into(), m.get(*k).cloned().unwrap_or(Value::Null));
     }
-    Value::Object(o)
-}
-async fn fiber_peer_index_item(s: &AppState, r: &Map<String, Value>) -> Value {
-    let pid: i64 = get_str(r, "id").parse().unwrap_or(-1);
-    let agg = one_bound(s, "SELECT count(*) AS c, COALESCE(sum(local_balance),0) AS b FROM fiber_channels WHERE fiber_peer_id = $1 AND state_name = 'CHANNEL_READY'", &[int(pid)]).await;
-    let mut o = match pickv(
-        r,
-        &[
-            "name",
-            "peer_id",
-            "rpc_listening_addr",
-            "first_channel_opened_at",
-            "last_channel_updated_at",
-        ],
-    ) {
-        Value::Object(m) => m,
-        _ => serde_json::Map::new(),
-    };
-    let cnt: i64 = agg.as_ref().map(|a| get_i64(a, "c")).unwrap_or(0);
-    o.insert("channels_count".into(), Value::Number(cnt.into()));
-    o.insert(
-        "total_local_balance".into(),
-        agg.as_ref()
-            .map(|a| get_str(a, "b"))
-            .map(Value::String)
-            .unwrap_or(Value::String("0".into())),
-    );
     Value::Object(o)
 }
 fn fiber_channel_item(m: &Map<String, Value>) -> Value {
@@ -4374,204 +4346,6 @@ async fn pf_txs_csv(State(s): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 // ---------- Fiber ----------
-async fn fiber_peers_index(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let (page, per) = match pagination(&q) {
-        Ok(v) => v,
-        Err(e) => return err(e),
-    };
-    match page_rows(&s, "fiber_peers", "id", false, page, per, "").await {
-        Ok((rows, total)) => {
-            let mut items = Vec::new();
-            for r in &rows {
-                items.push(fiber_peer_index_item(&s, r).await);
-            }
-            json(
-                serde_json::json!({"data": {"fiber_peers": items}, "meta": {"total": total, "page_size": per}}),
-            )
-        }
-        Err(_) => notfound(),
-    }
-}
-async fn fiber_peer_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    match one_bound(
-        &s,
-        "SELECT * FROM fiber_peers WHERE peer_id = $1 LIMIT 1",
-        &[txt(&id)],
-    )
-    .await
-    {
-        Some(r) => {
-            let pid: i64 = get_str(&r, "id").parse().unwrap_or(-1);
-            let chans = all_bound(&s, "SELECT peer_id, channel_id, state_name, state_flags FROM fiber_channels WHERE fiber_peer_id = $1", &[int(pid)]).await;
-            let mut o = match pickv(
-                &r,
-                &[
-                    "peer_id",
-                    "rpc_listening_addr",
-                    "first_channel_opened_at",
-                    "last_channel_updated_at",
-                ],
-            ) {
-                Value::Object(m) => m,
-                _ => serde_json::Map::new(),
-            };
-            o.insert("fiber_channels".into(), Value::Array(chans.iter().map(|c| serde_json::json!({"peer_id": c.get("peer_id").cloned().unwrap_or(Value::Null), "channel_id": c.get("channel_id").cloned().unwrap_or(Value::Null), "state_name": c.get("state_name").cloned().unwrap_or(Value::Null), "state_flags": c.get("state_flags").cloned().unwrap_or(Value::Null)})).collect()));
-            json(v2_data(Value::Object(o)))
-        }
-        None => e2(
-            2011,
-            "fiber peer not found",
-            "No peer found by given peer id",
-            404,
-        ),
-    }
-}
-async fn fiber_peer_create(State(s): State<AppState>, Json(body): Json<Value>) -> Response {
-    // Mirror PeersController#test_connection + #create:
-    // probe the *submitted* rpc_listening_addr with list_channels; failure -> 2010/404.
-    // On success: find-or-initialize by peer_id, merge rpc addrs (uniq), save, 204.
-    // (Async FiberDetectWorker sync is Phase 4; enqueueing it here is out of scope.)
-    let peer_id = body
-        .get("peer_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let name_v = body.get("name").cloned().unwrap_or(Value::Null);
-    let raw_addr = body
-        .get("rpc_listening_addr")
-        .or_else(|| body.get("address"));
-    let addrs: Vec<String> = match raw_addr {
-        Some(Value::String(x)) => vec![x.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|x| x.as_str().map(|y| y.to_string()))
-            .collect(),
-        _ => vec![],
-    };
-    if peer_id.is_empty() || addrs.len() != 1 {
-        return e2(
-            2010,
-            "fiber peer params invalid",
-            "peer_id and a single rpc_listening_addr are required",
-            404,
-        );
-    }
-    let endpoint = addrs[0].clone();
-    let probe = ckb_explorer_core::external::HttpExternal::with_url(endpoint.clone());
-    if let Err(e) = probe
-        .call("list_channels", serde_json::json!([{"peer_id": null}]))
-        .await
-    {
-        return e2(2010, "fiber peer params invalid", &e, 404);
-    }
-    if let Some(p) = &s.pool {
-        let existing = one_bound(
-            &s,
-            "SELECT * FROM fiber_peers WHERE peer_id = $1 LIMIT 1",
-            &[txt(&peer_id)],
-        )
-        .await;
-        let mut merged: Vec<String> = Vec::new();
-        if let Some(ex) = &existing {
-            if let Some(Value::Array(arr)) = ex.get("rpc_listening_addr") {
-                for x in arr {
-                    if let Some(st) = x.as_str() {
-                        if !merged.contains(&st.to_string()) {
-                            merged.push(st.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        for a in &addrs {
-            if !merged.contains(a) {
-                merged.push(a.clone());
-            }
-        }
-        let result = match &existing {
-            Some(ex) => {
-                let rid: i64 = get_str(ex, "id").parse().unwrap_or(-1);
-                sqlx::query("UPDATE fiber_peers SET name = $1, rpc_listening_addr = $2, updated_at = now() WHERE id = $3")
-                    .bind(name_v.as_str().map(|x| x.to_string()))
-                    .bind(&merged)
-                    .bind(rid)
-                    .execute(p).await
-            }
-            None => sqlx::query("INSERT INTO fiber_peers (name, peer_id, rpc_listening_addr, created_at, updated_at) VALUES ($1,$2,$3,now(),now())")
-                .bind(name_v.as_str().map(|x| x.to_string()))
-                .bind(&peer_id)
-                .bind(&merged)
-                .execute(p).await,
-        };
-        if let Err(e) = result {
-            return e2(2010, "fiber peer params invalid", &e.to_string(), 404);
-        }
-    }
-    (axum::http::StatusCode::NO_CONTENT, "").into_response()
-}
-async fn fiber_channel_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    match one_bound(
-        &s,
-        "SELECT * FROM fiber_channels WHERE channel_id = $1 LIMIT 1",
-        &[txt(&id)],
-    )
-    .await
-    {
-        Some(r) => {
-            let fpid: i64 = get_str(&r, "fiber_peer_id").parse().unwrap_or(-1);
-            let remote_pid = get_str(&r, "peer_id");
-            let p1 = [int(fpid)];
-            let p2 = [txt(&remote_pid)];
-            let (local, remote) = tokio::join!(
-                one_bound(
-                    &s,
-                    "SELECT peer_id, name, rpc_listening_addr FROM fiber_peers WHERE id = $1 LIMIT 1",
-                    &p1,
-                ),
-                one_bound(
-                    &s,
-                    "SELECT peer_id, name, rpc_listening_addr FROM fiber_peers WHERE peer_id = $1 LIMIT 1",
-                    &p2,
-                ),
-            );
-            let mut o = match pickv(
-                &r,
-                &[
-                    "channel_id",
-                    "state_name",
-                    "state_flags",
-                    "shutdown_at",
-                    "created_at",
-                    "updated_at",
-                    "local_balance",
-                    "offered_tlc_balance",
-                    "remote_balance",
-                    "received_tlc_balance",
-                ],
-            ) {
-                Value::Object(m) => m,
-                _ => serde_json::Map::new(),
-            };
-            let peer_json = |p: &Option<Map<String, Value>>| -> Value {
-                match p {
-                    Some(x) => {
-                        serde_json::json!({"peer_id": x.get("peer_id").cloned().unwrap_or(Value::Null), "name": x.get("name").cloned().unwrap_or(Value::Null), "rpc_listening_addr": x.get("rpc_listening_addr").cloned().unwrap_or(Value::Null)})
-                    }
-                    None => Value::Null,
-                }
-            };
-            o.insert("local_peer".into(), peer_json(&local));
-            o.insert("remote_peer".into(), peer_json(&remote));
-            json(v2_data(Value::Object(o)))
-        }
-        None => e2(
-            2012,
-            "fiber channel not found",
-            "No channel found by given channel_id",
-            404,
-        ),
-    }
-}
 async fn fiber_graph_nodes(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
@@ -5003,12 +4777,6 @@ pub fn v2_router() -> Router<AppState> {
         .route("/portfolio/ckb_transactions", get(pf_txs))
         .route("/portfolio/ckb_transactions/download_csv", get(pf_txs_csv))
         // Fiber
-        .route(
-            "/fiber/peers",
-            get(fiber_peers_index).post(fiber_peer_create),
-        )
-        .route("/fiber/peers/{peer_id}", get(fiber_peer_show))
-        .route("/fiber/channels/{channel_id}", get(fiber_channel_show))
         .route("/fiber/graph_nodes", get(fiber_graph_nodes))
         .route("/fiber/graph_nodes/addresses", get(gn_addrs))
         .route("/fiber/graph_nodes/{node_id}", get(fiber_graph_node_show))

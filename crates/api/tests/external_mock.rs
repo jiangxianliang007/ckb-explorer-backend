@@ -127,7 +127,7 @@ async fn external_clients_via_mock_servers() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(j(r).await, serde_json::json!(true));
 
-    // Fiber peer create via RPC mock
+    // Legacy Fiber peer create endpoint is removed (returns 404)
     let req = Request::builder()
         .method("POST")
         .uri("/api/v2/fiber/peers")
@@ -138,7 +138,7 @@ async fn external_clients_via_mock_servers() {
         )))
         .unwrap();
     let r = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 
     // SSRI client direct (mock returns hex "TestToken" for every field call)
     let fields = state
