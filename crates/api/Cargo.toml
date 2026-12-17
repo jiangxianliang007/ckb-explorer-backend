@@ -24,6 +24,7 @@ csv.workspace = true
 hex.workspace = true
 sha2.workspace = true
 bigdecimal.workspace = true
+regex.workspace = true
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

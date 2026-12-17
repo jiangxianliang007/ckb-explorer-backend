@@ -34,6 +34,7 @@ blake2b_simd = "1"
 sha2 = "0.10"
 md-5 = "0.10"
 rand_core = "0.9"
+regex = "1"
 
 [package]
 name = "ckb-explorer-rust"

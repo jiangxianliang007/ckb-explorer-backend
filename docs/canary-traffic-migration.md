@@ -30,12 +30,14 @@ Because `diff-sidecar` replays every sampled mirrored request independently to b
 Before routing live client traffic to Rust, verify the following items:
 
 ### 2.1 Deploy Latest `master` Image
-Ensure the Rust API deployment is running the latest `master` build (commit `f70ec29` or newer), which includes:
+Ensure the Rust API deployment is running the latest `master` build, which includes:
 - `/api/v2/scripts/ckb_transactions` parity fixes
 - Mainnet CKB2019 short ACP address `code_hash` fix
 - `/api/v2/transactions/:id/raw` PG assembly + 10m Redis cache
 - `/api/v2/udt_hourly_statistics` 5m Redis cache
 - `PUT /api/v1/udts/:id` 128 KB `icon_file` size guard
+- CORS parity with Rails (`PARTNER_DOMAINS` + Vercel preview regex)
+- Graceful shutdown on `SIGTERM` / `SIGINT` for zero-downtime rolling updates
 - Clean UTC / integer / `null` formatting (see [rails-intentional-differences.md](rails-intentional-differences.md))
 
 ### 2.2 Infrastructure & Capacity
@@ -44,10 +46,9 @@ Ensure the Rust API deployment is running the latest `master` build (commit `f70
 - **Database Pool & Guardrails**: Verify `DB_MAX_CONNECTIONS` (default `10` per pod) and `DB_STATEMENT_TIMEOUT_MS` (default `15000`) fit your RDS connection budget as traffic scales up.
 - **Read-Only DB Credentials (Optional)**: During read-only canary stages, Rust only serves read traffic and can continue using a read-only PostgreSQL role if desired.
 
-### 2.3 Known Rust-Side Gaps to Keep in Mind
-Before routing **100%** of traffic or enabling **write** endpoints on Rust, note two operational items in `crates/api/src/lib.rs`:
-1. **CORS Origins**: Rust currently allows `https://explorer.nervos.org`, `https://pudge.explorer.nervos.org`, and `http://localhost:3000`. Legacy Rails (`config/initializers/cors.rb`) additionally allows `https://ckb-explorer-*.magickbase.vercel.app` and `ENV["PARTNER_DOMAINS"]`. If production depends on `PARTNER_DOMAINS` or Vercel preview origins, align Rust's `CorsLayer` before shifting browser traffic for those origins.
-2. **Graceful Shutdown (`SIGTERM`)**: `axum::serve` currently does not install a `SIGTERM` shutdown hook, so in-flight requests may receive `connection refused` at the exact instant a pod terminates during rolling restarts. Add `.with_graceful_shutdown(...)` before high-percentage cutover or perform pod restarts with a Kubernetes `preStop` sleep.
+### 2.3 Environment Parity Notes
+- **CORS (`PARTNER_DOMAINS`)**: Rust matches Rails' `config/initializers/cors.rb` (default origins, `https://ckb-explorer-*.magickbase.vercel.app`, and comma-separated `PARTNER_DOMAINS` exact strings or `/regex/`). If Rails has `PARTNER_DOMAINS` set in Kubernetes, pass the same env var to Rust pods.
+- **Rolling Restarts (`SIGTERM`)**: Rust handles `SIGTERM`/`SIGINT` via Axum graceful shutdown to drain in-flight requests. Pairing this with a short Kubernetes `preStop` sleep (e.g., `5s`) ensures kube-proxy/Nginx endpoint removal finishes before the socket closes.
 
 ---
 

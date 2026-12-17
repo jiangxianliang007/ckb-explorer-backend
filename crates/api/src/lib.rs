@@ -13,10 +13,12 @@ use axum::{
     routing::get,
     Router,
 };
+use regex::Regex;
 use sha2::{Digest as _, Sha256};
 use state::AppState;
+use std::sync::Arc;
 use std::time::Instant;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tracing_subscriber::EnvFilter;
 
 async fn v1_header_check(req: Request<Body>, next: Next) -> Response {
@@ -213,15 +215,71 @@ fn static_text(body: &'static str, ct: &str) -> Response {
     resp
 }
 
-pub fn build_router(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin([
-            "https://explorer.nervos.org".parse().unwrap(),
-            "https://pudge.explorer.nervos.org".parse().unwrap(),
-            "http://localhost:3000".parse().unwrap(),
-        ])
+#[derive(Debug, Clone)]
+struct CorsOrigins {
+    exact: Vec<String>,
+    regexes: Vec<Regex>,
+}
+
+impl CorsOrigins {
+    fn from_partner_domains(partner_domains: Option<&str>) -> Self {
+        let mut exact = vec![
+            "https://explorer.nervos.org".to_string(),
+            "https://pudge.explorer.nervos.org".to_string(),
+            "http://localhost:3000".to_string(),
+        ];
+        let mut regexes = vec![Regex::new(
+            r"\Ahttps://ckb-explorer-.*\.magickbase\.vercel\.app\z",
+        )
+        .expect("static vercel preview regex is valid")];
+
+        if let Some(raw) = partner_domains {
+            for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if entry.len() >= 2 && entry.starts_with('/') && entry.ends_with('/') {
+                    let pattern = &entry[1..entry.len() - 1];
+                    match Regex::new(pattern) {
+                        Ok(re) => regexes.push(re),
+                        Err(err) => {
+                            tracing::warn!(
+                                pattern = %entry,
+                                error = %err,
+                                "ignoring invalid regex in PARTNER_DOMAINS"
+                            );
+                        }
+                    }
+                } else {
+                    exact.push(entry.to_string());
+                }
+            }
+        }
+
+        Self { exact, regexes }
+    }
+
+    fn is_allowed(&self, origin: &str) -> bool {
+        self.exact.iter().any(|e| e == origin) || self.regexes.iter().any(|re| re.is_match(origin))
+    }
+}
+
+fn build_cors_layer(partner_domains: Option<&str>) -> CorsLayer {
+    let origins = Arc::new(CorsOrigins::from_partner_domains(partner_domains));
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _req_parts| {
+                origin.to_str().map(|s| origins.is_allowed(s)).unwrap_or(false)
+            },
+        ))
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let partner_domains = std::env::var("PARTNER_DOMAINS").ok();
+    build_router_with_partner_domains(state, partner_domains.as_deref())
+}
+
+fn build_router_with_partner_domains(state: AppState, partner_domains: Option<&str>) -> Router {
+    let cors = build_cors_layer(partner_domains);
     let inner = Router::new()
         .route("/", get(homepage))
         .route("/api_doc.html", get(|| async { static_text("<meta http-equiv=\"refresh\" content=\"0; url=https://onnhbgvkmy.apifox.cn/\">\n", "text/html; charset=utf-8") }))
@@ -279,6 +337,35 @@ fn init_tracing() {
             .json()
             .with_current_span(false)
             .try_init();
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %err, "failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("received SIGINT, starting graceful shutdown"),
+        _ = terminate => tracing::info!("received SIGTERM, starting graceful shutdown"),
     }
 }
 
@@ -354,6 +441,77 @@ pub async fn serve() -> anyhow::Result<()> {
         redis_status = "connected",
         "ckb-explorer-rust api listening"
     );
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("ckb-explorer-rust api shut down cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_router_with_partner_domains, state::AppState, CorsOrigins};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[test]
+    fn cors_origins_match_rails_defaults_vercel_and_partner_domains() {
+        let origins = CorsOrigins::from_partner_domains(Some(
+            "https://partner.example.com, /localhost:\\d*/, /[invalid-regex/",
+        ));
+
+        assert!(origins.is_allowed("https://explorer.nervos.org"));
+        assert!(origins.is_allowed("https://pudge.explorer.nervos.org"));
+        assert!(origins.is_allowed("http://localhost:3000"));
+        assert!(origins.is_allowed("https://ckb-explorer-git-feat.magickbase.vercel.app"));
+        assert!(origins.is_allowed("https://partner.example.com"));
+        assert!(origins.is_allowed("http://localhost:4173"));
+
+        assert!(!origins.is_allowed("https://evil.example.com"));
+        assert!(!origins.is_allowed("https://ckb-explorer-git-featXmagickbase.vercel.app"));
+    }
+
+    #[tokio::test]
+    async fn cors_middleware_echoes_allowed_origins_and_blocks_unknown() {
+        let app = build_router_with_partner_domains(
+            AppState::for_tests(None),
+            Some("https://partner.example.com,/https:\\/\\/staging\\.example\\.org/"),
+        );
+
+        for allowed in [
+            "https://explorer.nervos.org",
+            "https://ckb-explorer-preview.magickbase.vercel.app",
+            "https://partner.example.com",
+            "https://staging.example.org",
+        ] {
+            let req = Request::builder()
+                .uri("/")
+                .header(header::ORIGIN, allowed)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(allowed)
+            );
+        }
+
+        let req = Request::builder()
+            .uri("/")
+            .header(header::ORIGIN, "https://untrusted.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
 }
