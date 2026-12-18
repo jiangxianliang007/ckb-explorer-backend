@@ -205,7 +205,97 @@ No database rollback is required because Rust and Rails share the exact same Pos
 
 ## 6. Post-100% Cutover Cleanup
 
-Once `100%` of `/api/` traffic has soaked cleanly on Rust for 48+ hours:
+Once `100%` of `/api/` traffic has soaked cleanly on Rust:
+
 1. Disable `/_mirror` in Nginx and shut down `ckb-explorer-diff-sidecar`.
-2. Route root static files (`/`, `/robots.txt`, `/api_doc.html`, `/maintenance.json`) to `rust_backend` (leaving only `/sidekiq` on Rails if Sidekiq Web is still needed during Phase 3/4).
-3. Decommission the legacy Rails `web` (Puma) API deployment.
+2. Route all traffic—including root static endpoints (`/`, `/robots.txt`, `/api_doc.html`, `/maintenance.json`, which are compiled directly into the Rust binary)—to `rust_backend`.
+3. Decommission the legacy Rails `web` (`ckb-explorer-api` / Puma) Deployment.
+   > **Note**: Keep the legacy Rails background deployments (`blocksyncer`, `poolsyncer`, `worker`, `scheduler`) running until Phase 3/4 is complete. If you still need the `/sidekiq` Web UI, keep a single minimal `ckb-explorer-api` pod and use **Option B** below.
+
+### 6.1 Final Nginx Configuration (100% Rust, Rails Web Decommissioned)
+
+**Option A — Full cutover (recommended when `/sidekiq` Web UI is not exposed via Nginx):**
+
+```nginx
+http {
+    upstream rust_backend {
+        server ckb-explorer-rust-api:3001;
+        keepalive 64;
+    }
+
+    server {
+        listen 80;
+
+        # All /api/* and root static routes (/, /robots.txt, /api_doc.html, /maintenance.json)
+        location / {
+            proxy_pass http://rust_backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+```
+
+**Option B — 100% Rust for API & static routes, keeping `/sidekiq` on a minimal Rails pod:**
+
+```nginx
+http {
+    upstream rust_backend {
+        server ckb-explorer-rust-api:3001;
+        keepalive 64;
+    }
+
+    upstream rails_backend {
+        server ckb-explorer-api:3000;
+        keepalive 8;
+    }
+
+    server {
+        listen 80;
+
+        location ^~ /sidekiq {
+            proxy_pass http://rails_backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        location / {
+            proxy_pass http://rust_backend;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+```
+
+### 6.2 Reload & Smoke-Test
+
+```bash
+nginx -t && nginx -s reload
+
+# Verify root static routes and API are served by Rust
+for path in "/" "/robots.txt" "/api_doc.html" "/maintenance.json"; do
+  echo "=== $path ==="
+  curl -sS -i "https://<api-host>${path}" | head -n 10
+done
+
+curl -sS -H 'Content-Type: application/vnd.api+json' \
+     -H 'Accept: application/vnd.api+json' \
+     "https://<api-host>/api/v1/statistics/tip_block_number"
+```
+
+After verifying traffic is 100% served by `ckb-explorer-rust-api` with `0` errors:
+- Scale down and remove `ckb-explorer-diff-sidecar`.
+- Scale down and remove `ckb-explorer-api` (Puma web) if using Option A (or scale to `1` minimal replica if using Option B for `/sidekiq`).
