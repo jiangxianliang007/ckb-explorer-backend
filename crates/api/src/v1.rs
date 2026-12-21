@@ -1865,8 +1865,77 @@ async fn blocks_show(State(s): State<AppState>, Path(id): Path<String>) -> Respo
         Err(resp) => resp,
     }
 }
-async fn blocks_csv(State(s): State<AppState>, Query(_q): Query<Q>) -> Response {
-    let rows = all(&s, "SELECT number, block_hash, timestamp, reward, ckb_transactions_count FROM blocks ORDER BY number DESC LIMIT 10000").await;
+#[derive(Clone, Copy)]
+enum CsvRange {
+    Blocks,
+    Transactions,
+    DaoTransactions,
+    DaoCells,
+}
+
+// Columns and operators come exclusively from the query type. Bind all user values,
+// including heights used to look up the timestamp bounds in the Rails DAO exports.
+fn csv_filter(
+    q: &Q,
+    target: CsvRange,
+    params: &mut Vec<ckb_explorer_core::db::Bound>,
+) -> Result<String, &'static str> {
+    let (height, time) = match target {
+        CsvRange::Blocks => ("number", "timestamp"),
+        CsvRange::Transactions | CsvRange::DaoTransactions => ("t.block_number", "t.block_timestamp"),
+        CsvRange::DaoCells => ("", "block_timestamp"),
+    };
+    let parse = |key: &str| {
+        q.get(key)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<i64>()
+                    .ok()
+                    .filter(|n| *n >= 0)
+                    .ok_or("Expected non-negative heights and millisecond timestamps")
+            })
+            .transpose()
+    };
+    let mut sql = String::new();
+    for (number, date, op) in [
+        ("start_number", "start_date", ">="),
+        ("end_number", "end_date", "<="),
+    ] {
+        if let Some(n) = parse(number)? {
+            params.push(int(n));
+            let i = params.len();
+            if matches!(target, CsvRange::DaoTransactions | CsvRange::DaoCells) {
+                sql.push_str(&format!(
+                    " AND {time} {op} (SELECT timestamp FROM blocks WHERE number = ${i})"
+                ));
+                continue;
+            }
+            sql.push_str(&format!(" AND {height} {op} ${i}"));
+        }
+        if let Some(ms) = parse(date)? {
+            params.push(int(ms));
+            sql.push_str(&format!(" AND {time} {op} ${}", params.len()));
+        }
+    }
+    Ok(sql)
+}
+
+fn csv_range_error(detail: &str) -> Response {
+    e(1003, "Invalid CSV range", detail, 422)
+}
+
+const BLOCKS_CSV_SELECT: &str =
+    "SELECT number, miner_hash, timestamp, reward, ckb_transactions_count FROM blocks";
+
+async fn blocks_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let mut params = Vec::new();
+    let filter = match csv_filter(&q, CsvRange::Blocks, &mut params) {
+        Ok(filter) => filter,
+        Err(detail) => return csv_range_error(detail),
+    };
+    let sql = format!("{BLOCKS_CSV_SELECT} WHERE TRUE{filter} ORDER BY number DESC LIMIT 10000");
+    let rows = all_bound(&s, &sql, &params).await;
     csv_response(
         "blocks.csv",
         &[
@@ -1877,19 +1946,19 @@ async fn blocks_csv(State(s): State<AppState>, Query(_q): Query<Q>) -> Response 
             "Miner",
             "date(UTC)",
         ],
-        rows.iter()
-            .map(|r| {
-                vec![
-                    get_str(r, "number"),
-                    get_str(r, "ckb_transactions_count"),
-                    get_str(r, "timestamp"),
-                    shannon_to_ckb(&get_str(r, "reward")),
-                    get_str(r, "miner_hash"),
-                    date_utc_ms(get_str(r, "timestamp").parse().unwrap_or(0)),
-                ]
-            })
-            .collect(),
+        rows.iter().map(block_csv_row).collect(),
     )
+}
+
+fn block_csv_row(r: &Map<String, Value>) -> Vec<String> {
+    vec![
+        get_str(r, "number"),
+        get_str(r, "ckb_transactions_count"),
+        get_str(r, "timestamp"),
+        shannon_to_ckb(&get_str(r, "reward")),
+        get_str(r, "miner_hash"),
+        date_utc_ms(get_str(r, "timestamp").parse().unwrap_or(0)),
+    ]
 }
 
 pub(crate) async fn display_cells_pub(
@@ -3946,8 +4015,31 @@ async fn dao_depositors(State(s): State<AppState>, Query(_q): Query<Q>) -> Respo
         .collect();
     json(v1_list_no_meta(items, "dao_depositor"))
 }
-async fn dao_depositors_csv(State(s): State<AppState>) -> Response {
-    let rows = all(&s, "SELECT address_hash, dao_deposit FROM addresses WHERE dao_deposit > 0 ORDER BY dao_deposit DESC LIMIT 50000").await;
+async fn dao_depositors_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let mut params = Vec::new();
+    let filter = match csv_filter(&q, CsvRange::DaoCells, &mut params) {
+        Ok(filter) => filter,
+        Err(detail) => return csv_range_error(detail),
+    };
+    // Match ExportDaoDepositorsJob. Filter live cells by creation time, then count
+    // each original deposit once even if its transaction has multiple withdrawal outputs.
+    let sql = format!(
+        "WITH live_dao AS (
+            SELECT address_id, capacity, ckb_transaction_id, cell_type
+            FROM cell_outputs WHERE status = 0 AND cell_type IN (1, 2){filter}
+        ), deposits AS (
+            SELECT address_id, capacity FROM live_dao WHERE cell_type = 1
+            UNION ALL
+            SELECT address_id, capacity FROM cell_outputs
+            WHERE cell_type = 1 AND consumed_by_id IN (
+                SELECT ckb_transaction_id FROM live_dao WHERE cell_type = 2
+            )
+        )
+        SELECT a.address_hash, SUM(d.capacity)::numeric(64,0) AS dao_deposit
+        FROM deposits d JOIN addresses a ON a.id = d.address_id::bigint
+        GROUP BY a.address_hash ORDER BY dao_deposit DESC, a.address_hash"
+    );
+    let rows = all_bound(&s, &sql, &params).await;
     csv_response(
         "dao_depositors.csv",
         &["Address", "Capacity"],
@@ -5320,11 +5412,23 @@ async fn udt_holder_alloc(State(s): State<AppState>, Path(id): Path<String>) -> 
         "lock_hashes": lock_hashes,
     }))
 }
-async fn udt_csv_generic(s: AppState, id: String, filename: &str) -> Response {
+async fn udt_csv_generic(s: AppState, q: Q, filename: &str) -> Response {
+    let id = q.get("id").cloned().unwrap_or_default();
     if find_udt(&s, &id).await.is_none() {
         return udt_err();
     }
-    let rows = all_bound(&s, "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1 ORDER BY t.id DESC LIMIT 50000", &[txt(&id)]).await;
+    let mut params = vec![txt(&id)];
+    let filter = match csv_filter(&q, CsvRange::Transactions, &mut params) {
+        Ok(filter) => filter,
+        Err(detail) => return csv_range_error(detail),
+    };
+    let sql = format!(
+        "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee
+         FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id
+         JOIN udts u ON u.id = ut.udt_id
+         WHERE u.type_hash = $1{filter} ORDER BY t.id DESC LIMIT 50000"
+    );
+    let rows = all_bound(&s, &sql, &params).await;
     let is_omiga = filename.contains("inscription");
     let header: &[&str] = if is_omiga {
         &[
@@ -5608,8 +5712,20 @@ async fn udt_verification_update(
     }
     json(Value::String("ok".into()))
 }
-async fn contract_txs_csv(State(s): State<AppState>) -> Response {
-    let rows = all(&s, "SELECT t.tx_hash, a.address_hash, t.block_number, t.block_timestamp, de.event_type, de.value, t.transaction_fee FROM dao_events de JOIN ckb_transactions t ON t.id = de.ckb_transaction_id JOIN addresses a ON a.id = de.address_id::bigint ORDER BY t.block_timestamp DESC LIMIT 50000").await;
+async fn contract_txs_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let mut params = Vec::new();
+    let filter = match csv_filter(&q, CsvRange::DaoTransactions, &mut params) {
+        Ok(filter) => filter,
+        Err(detail) => return csv_range_error(detail),
+    };
+    let sql = format!(
+        "SELECT t.tx_hash, a.address_hash, t.block_number, t.block_timestamp,
+                de.event_type, de.value, t.transaction_fee
+         FROM dao_events de JOIN ckb_transactions t ON t.id = de.ckb_transaction_id
+         JOIN addresses a ON a.id = de.address_id::bigint
+         WHERE TRUE{filter} ORDER BY t.block_timestamp DESC, t.id DESC LIMIT 50000"
+    );
+    let rows = all_bound(&s, &sql, &params).await;
     csv_response(
         "contract_transactions.csv",
         &[
@@ -5745,28 +5861,13 @@ async fn omiga_show(
     udt_show_h(s, id, "omiga", q).await
 }
 async fn sudt_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    udt_csv_generic(
-        s,
-        q.get("id").cloned().unwrap_or_default(),
-        "udt_transactions.csv",
-    )
-    .await
+    udt_csv_generic(s, q, "udt_transactions.csv").await
 }
 async fn xudt_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    udt_csv_generic(
-        s,
-        q.get("id").cloned().unwrap_or_default(),
-        "xudt_transactions.csv",
-    )
-    .await
+    udt_csv_generic(s, q, "xudt_transactions.csv").await
 }
 async fn omiga_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    udt_csv_generic(
-        s,
-        q.get("id").cloned().unwrap_or_default(),
-        "inscription_transactions.csv",
-    )
-    .await
+    udt_csv_generic(s, q, "inscription_transactions.csv").await
 }
 
 // ---------- router ----------
@@ -5944,6 +6045,76 @@ mod tests {
     };
     use axum::http::{HeaderMap, HeaderValue};
     use serde_json::json;
+
+    #[test]
+    fn csv_ranges_are_inclusive_and_keep_token_binding() {
+        use super::{csv_filter, CsvRange, Q};
+        use ckb_explorer_core::db::Bound;
+
+        let q = Q::from([
+            ("start_number".into(), "0".into()),
+            ("end_number".into(), "42".into()),
+            ("start_date".into(), "1700000000000".into()),
+            ("end_date".into(), "1700000000001".into()),
+        ]);
+        let mut params = vec![super::txt("token")];
+        assert_eq!(
+            csv_filter(&q, CsvRange::Transactions, &mut params).unwrap(),
+            " AND t.block_number >= $2 AND t.block_timestamp >= $3 AND t.block_number <= $4 AND t.block_timestamp <= $5"
+        );
+        assert!(matches!(
+            params.as_slice(),
+            [Bound::Text(_), Bound::Int(0), Bound::Int(1700000000000), Bound::Int(42), Bound::Int(1700000000001)]
+        ));
+        assert_eq!(
+            csv_filter(&q, CsvRange::Blocks, &mut vec![]).unwrap(),
+            " AND number >= $1 AND timestamp >= $2 AND number <= $3 AND timestamp <= $4"
+        );
+    }
+
+    #[test]
+    fn dao_csv_uses_height_timestamp_over_date_per_bound() {
+        use super::{csv_filter, CsvRange, Q};
+
+        let q = Q::from([
+            ("start_number".into(), "42".into()),
+            ("start_date".into(), "123".into()),
+            ("end_date".into(), "456".into()),
+        ]);
+        for (target, col) in [
+            (CsvRange::DaoCells, "block_timestamp"),
+            (CsvRange::DaoTransactions, "t.block_timestamp"),
+        ] {
+            assert_eq!(
+                csv_filter(&q, target, &mut vec![]).unwrap(),
+                format!(" AND {col} >= (SELECT timestamp FROM blocks WHERE number = $1) AND {col} <= $2")
+            );
+        }
+    }
+
+    #[test]
+    fn csv_filters_allow_open_bounds_and_reject_invalid_numbers() {
+        use super::{csv_filter, CsvRange, Q};
+
+        let mut q = Q::new();
+        let filter = |q: &Q| csv_filter(q, CsvRange::Blocks, &mut vec![]);
+        assert_eq!(filter(&q).unwrap(), "");
+        q.insert("end_number".into(), "42".into());
+        assert_eq!(filter(&q).unwrap(), " AND number <= $1");
+        for bad in ["-1", "1 OR TRUE", "9223372036854775808"] {
+            q.insert("start_date".into(), bad.into());
+            assert!(filter(&q).is_err());
+        }
+    }
+
+    #[test]
+    fn block_csv_includes_miner_and_transaction_count() {
+        assert!(super::BLOCKS_CSV_SELECT.contains("miner_hash"));
+        let row = json!({"miner_hash": "ckb1example", "ckb_transactions_count": 1});
+        let fields = super::block_csv_row(row.as_object().unwrap());
+        assert_eq!(fields[1], "1");
+        assert_eq!(fields[4], "ckb1example");
+    }
 
     #[test]
     fn computes_dao_apc_and_market_data_formatting() {
