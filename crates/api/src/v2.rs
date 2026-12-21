@@ -2916,8 +2916,86 @@ async fn nft_transfer_show(State(s): State<AppState>, Path(id): Path<String>) ->
         None => notfound(),
     }
 }
-async fn nft_transfers_csv(State(s): State<AppState>) -> Response {
-    let rows = all(&s, "SELECT tt.id, ti.token_id, tt.action, fa.address_hash AS from_addr, ta.address_hash AS to_addr, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee FROM token_transfers tt JOIN token_items ti ON ti.id = tt.item_id JOIN ckb_transactions t ON t.id = tt.transaction_id LEFT JOIN addresses fa ON fa.id = tt.from_id LEFT JOIN addresses ta ON ta.id = tt.to_id ORDER BY tt.id DESC LIMIT 50000").await;
+async fn nft_transfers_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let header: &[&str] = &[
+        "Txn hash",
+        "Blockno",
+        "UnixTimestamp",
+        "NFT ID",
+        "Method",
+        "NFT From",
+        "NFT to",
+        "TxnFee(CKB)",
+        "date(UTC)",
+    ];
+    let Some(cid_raw) = q
+        .get("collection_id")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    else {
+        return csv_response("token_transfers.csv", header, vec![]);
+    };
+    let coll = if cid_raw.bytes().all(|b| b.is_ascii_digit()) {
+        let cid: i64 = cid_raw.parse().unwrap_or(-1);
+        one_bound(
+            &s,
+            "SELECT id FROM token_collections WHERE id = $1 LIMIT 1",
+            &[int(cid)],
+        )
+        .await
+    } else {
+        one_bound(
+            &s,
+            "SELECT id FROM token_collections WHERE sn = $1 LIMIT 1",
+            &[txt(cid_raw)],
+        )
+        .await
+    };
+    let Some(coll) = coll else {
+        return csv_response("token_transfers.csv", header, vec![]);
+    };
+    let coll_id: i64 = get_str(&coll, "id").parse().unwrap_or(-1);
+
+    let range = crate::csv_export::CsvRange::from_query(&q);
+    let mut conds = vec!["ti.collection_id = $1".to_string()];
+    let mut params = vec![int(coll_id)];
+    let mut idx = 2usize;
+    if let Some(v) = range.start_date {
+        conds.push(format!("t.block_timestamp >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_date {
+        conds.push(format!("t.block_timestamp <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.start_number {
+        conds.push(format!("t.block_number >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_number {
+        conds.push(format!("t.block_number <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    let limit = s.cfg.query_default_limit.max(1);
+    params.push(int(limit));
+    let sql = format!(
+        "SELECT tt.id, ti.token_id, tt.action, convert_from(fa.address_hash, 'UTF8') AS from_addr, convert_from(ta.address_hash, 'UTF8') AS to_addr, \
+         t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee \
+         FROM token_transfers tt \
+         JOIN token_items ti ON ti.id = tt.item_id \
+         JOIN ckb_transactions t ON t.id = tt.transaction_id \
+         LEFT JOIN addresses fa ON fa.id = tt.from_id \
+         LEFT JOIN addresses ta ON ta.id = tt.to_id \
+         WHERE {} \
+         ORDER BY tt.id DESC \
+         LIMIT ${idx}",
+        conds.join(" AND ")
+    );
+    let rows = all_bound(&s, &sql, &params).await;
     fn method_for(action: &str) -> String {
         match action {
             "normal" | "0" => "Transfer".into(),
@@ -2925,46 +3003,33 @@ async fn nft_transfers_csv(State(s): State<AppState>) -> Response {
             _ => "Mint".into(),
         }
     }
-    fn ckb(v: &str) -> String {
-        let n: i128 = v.parse().unwrap_or(0);
-        let s = format!("{}.{:08}", n / 100_000_000, (n % 100_000_000).abs());
-        let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-        if s.is_empty() {
-            "0".into()
-        } else {
-            s
-        }
-    }
-    fn date_utc(ts: i64) -> String {
-        chrono::DateTime::from_timestamp_millis(ts)
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_default()
-    }
     csv_response(
         "token_transfers.csv",
-        &[
-            "Txn hash",
-            "Blockno",
-            "UnixTimestamp",
-            "NFT ID",
-            "Method",
-            "NFT From",
-            "NFT to",
-            "TxnFee(CKB)",
-            "date(UTC)",
-        ],
+        header,
         rows.iter()
             .map(|r| {
+                let from_addr = get_str(r, "from_addr");
+                let to_addr = get_str(r, "to_addr");
                 vec![
                     get_str(r, "tx_hash"),
                     get_str(r, "block_number"),
                     get_str(r, "block_timestamp"),
                     get_str(r, "token_id"),
                     method_for(&get_str(r, "action")),
-                    get_str(r, "from_addr"),
-                    get_str(r, "to_addr"),
-                    ckb(&get_str(r, "transaction_fee")),
-                    date_utc(get_str(r, "block_timestamp").parse().unwrap_or(0)),
+                    if from_addr.is_empty() {
+                        "/".into()
+                    } else {
+                        from_addr
+                    },
+                    if to_addr.is_empty() {
+                        "/".into()
+                    } else {
+                        to_addr
+                    },
+                    crate::csv_export::shannon_to_ckb(&get_str(r, "transaction_fee")),
+                    crate::csv_export::date_utc_ms(
+                        get_str(r, "block_timestamp").parse().unwrap_or(0),
+                    ),
                 ]
             })
             .collect(),

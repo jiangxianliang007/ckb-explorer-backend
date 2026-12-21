@@ -36,9 +36,12 @@ const BLOCK_HASH: &str = "0xabababababababababababababababababababababababababab
 const TX_HASH: &str = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 const TYPE_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
+static PG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL with seeded PG"]
 async fn pg_blocks_and_tx() {
+    let _guard = PG_LOCK.lock().await;
     let Some(app) = app_with_pg().await else {
         panic!("TEST_DATABASE_URL not set");
     };
@@ -474,4 +477,505 @@ async fn pg_udt_write_and_verification_flow() {
         .bind(xudt_id)
         .execute(&pool)
         .await;
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL with seeded PG"]
+async fn pg_csv_exports_parity() {
+    let _guard = PG_LOCK.lock().await;
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect pg");
+    let app = build_router(AppState::for_tests(Some(pool.clone())));
+
+    let get_csv_v1 = |uri: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("content-type", "application/vnd.api+json")
+            .header("accept", "application/vnd.api+json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let get_csv_v2 = |uri: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    };
+    async fn text(resp: axum::response::Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    // Seed isolated blocks/txs/cells/DAO/UDT/Omiga/NFT rows for range & logic testing
+    let b1_id: i64 = 900_001;
+    let b2_id: i64 = 900_002;
+    let b3_id: i64 = 900_003;
+    let a1_id: i64 = 900_001;
+    let a2_id: i64 = 900_002;
+    let tx1_id: i64 = 900_001;
+    let tx2_id: i64 = 900_002;
+    let tx3_id: i64 = 900_003;
+    let udt_x_id: i64 = 900_001;
+    let udt_o_id: i64 = 900_002;
+    let ts_x_id: i64 = 900_001;
+    let btc_addr_id: i64 = 900_001;
+    let coll_id: i64 = 900_001;
+    let item_id: i64 = 900_001;
+
+    let miner1 = "ckb1qcsvminer1111111111111111111111111111111111";
+    let miner2 = "ckb1qcsvminer2222222222222222222222222222222222";
+    let addr1 = "ckb1qcsvaddr11111111111111111111111111111111111";
+    let addr2 = "ckb1qcsvaddr22222222222222222222222222222222222";
+    let btc_owner = "bc1qcsvmergedowner00000000000000000000";
+    let x_th = "0x9999999999999999999999999999999999999999999999999999999999990001";
+    let o_th = "0x9999999999999999999999999999999999999999999999999999999999990002";
+    let o_info_th_hex = "9999999999999999999999999999999999999999999999999999999999990003";
+
+    // Cleanup any leftovers from interrupted runs
+    for q in [
+        "DELETE FROM token_transfers WHERE id IN (900001, 900002)",
+        "DELETE FROM token_items WHERE id = 900001",
+        "DELETE FROM token_collections WHERE id = 900001",
+        "DELETE FROM bitcoin_address_mappings WHERE id IN (900001, 900002)",
+        "DELETE FROM bitcoin_addresses WHERE id = 900001",
+        "DELETE FROM omiga_inscription_infos WHERE id = 900001",
+        "DELETE FROM udt_transactions WHERE udt_id IN (900001, 900002)",
+        "DELETE FROM udts WHERE id IN (900001, 900002)",
+        "DELETE FROM dao_events WHERE id IN (900001, 900002)",
+        "DELETE FROM cell_data WHERE cell_output_id IN (900001, 900002, 900003, 900004, 900005, 900006, 900007)",
+        "DELETE FROM cell_outputs WHERE id IN (900001, 900002, 900003, 900004, 900005, 900006, 900007)",
+        "DELETE FROM account_books WHERE id IN (900001, 900002, 900003)",
+        "DELETE FROM ckb_transactions WHERE id IN (900001, 900002, 900003)",
+        "DELETE FROM blocks WHERE id IN (900001, 900002, 900003)",
+        "DELETE FROM addresses WHERE id IN (900001, 900002)",
+        "DELETE FROM type_scripts WHERE id = 900001",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+
+    sqlx::query(
+        "INSERT INTO type_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES ($1, decode('a1','hex'), decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', $2, now(), now())",
+    )
+    .bind(ts_x_id)
+    .bind(x_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO addresses (id, balance, address_hash, ckb_transactions_count, lock_hash, dao_deposit, interest, live_cells_count, mined_blocks_count, lock_script_id, balance_occupied, created_at, updated_at) \
+         VALUES ($1, 1000000000, $2, 2, decode('aa00000000000000000000000000000000000000000000000000000000000001','hex'), 999999999999, 0, 1, 0, 1, 0, now(), now()), \
+                ($3, 1000000000, $4, 1, decode('aa00000000000000000000000000000000000000000000000000000000000002','hex'), 0, 0, 1, 0, 1, 0, now(), now())",
+    )
+    .bind(a1_id)
+    .bind(addr1.as_bytes())
+    .bind(a2_id)
+    .bind(addr2.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3 blocks at numbers 900010, 900011, 900012
+    sqlx::query(
+        "INSERT INTO blocks (id, block_hash, number, parent_hash, timestamp, transactions_root, uncles_count, version, proposals_count, cell_consumed, miner_hash, reward, total_transaction_fee, ckb_transactions_count, total_cell_capacity, epoch, reward_status, received_tx_fee_status, received_tx_fee, nonce, start_number, length, live_cell_changes, block_size, cycles, difficulty, created_at, updated_at) \
+         VALUES ($1, decode('bb00000000000000000000000000000000000000000000000000000000000001','hex'), 900010, decode('0000000000000000000000000000000000000000000000000000000000000000','hex'), 1710000001000, decode('2222222222222222222222222222222222222222222222222222222222222222','hex'), 0, 0, 0, 0, $4, 10000000000, 0, 2, 0, 0, 0, 0, 0, 0, 0, 100, 0, 100, 100, 100, now(), now()), \
+                ($2, decode('bb00000000000000000000000000000000000000000000000000000000000002','hex'), 900011, decode('bb00000000000000000000000000000000000000000000000000000000000001','hex'), 1710000002000, decode('2222222222222222222222222222222222222222222222222222222222222222','hex'), 0, 0, 0, 0, $5, 20000000000, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100, 0, 100, 100, 100, now(), now()), \
+                ($3, decode('bb00000000000000000000000000000000000000000000000000000000000003','hex'), 900012, decode('bb00000000000000000000000000000000000000000000000000000000000002','hex'), 1710000003000, decode('2222222222222222222222222222222222222222222222222222222222222222','hex'), 0, 0, 0, 0, $4, 30000000000, 0, 3, 0, 0, 0, 0, 0, 0, 0, 100, 0, 100, 100, 100, now(), now())",
+    )
+    .bind(b1_id)
+    .bind(b2_id)
+    .bind(b3_id)
+    .bind(miner1.as_bytes())
+    .bind(miner2.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3 committed transactions (tx1 in 900010, tx2 in 900011, tx3 in 900012)
+    sqlx::query(
+        "INSERT INTO ckb_transactions (id, tx_hash, block_id, block_number, block_timestamp, tx_status, version, is_cellbase, transaction_fee, live_cell_changes, capacity_involved, bytes, cycles, tx_index, tags) \
+         VALUES ($1, decode('cc00000000000000000000000000000000000000000000000000000000000001','hex'), $4, 900010, 1710000001000, 2, 0, false, 100000, 0, 0, 100, 100, 0, ARRAY['dao']::varchar[]), \
+                ($2, decode('cc00000000000000000000000000000000000000000000000000000000000002','hex'), $5, 900011, 1710000002000, 2, 0, false, 200000, 0, 0, 100, 100, 0, ARRAY['dao']::varchar[]), \
+                ($3, decode('cc00000000000000000000000000000000000000000000000000000000000003','hex'), $6, 900012, 1710000003000, 2, 0, false, 300000, 0, 0, 100, 100, 0, ARRAY[]::varchar[])",
+    )
+    .bind(tx1_id)
+    .bind(tx2_id)
+    .bind(tx3_id)
+    .bind(b1_id)
+    .bind(b2_id)
+    .bind(b3_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO account_books (id, address_id, ckb_transaction_id, income, block_number, tx_index) \
+         VALUES (900001, $1, $2, 100, 900010, 0), (900002, $1, $3, 200, 900011, 0), (900003, $1, $4, 300, 900012, 0)",
+    )
+    .bind(a1_id)
+    .bind(tx1_id)
+    .bind(tx2_id)
+    .bind(tx3_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // DAO events on tx1 (deposit_to_dao=0) & tx2 (withdraw_from_dao=2)
+    sqlx::query(
+        "INSERT INTO dao_events (id, block_id, ckb_transaction_id, address_id, contract_id, event_type, value, status, block_timestamp, cell_index, created_at, updated_at) \
+         VALUES (900001, $1, $3, $5, 1, 0, 50000000000, 1, 1710000001000, 0, now(), now()), \
+                (900002, $2, $4, $5, 1, 2, 30000000000, 1, 1710000002000, 0, now(), now())",
+    )
+    .bind(b1_id)
+    .bind(b2_id)
+    .bind(tx1_id)
+    .bind(tx2_id)
+    .bind(a1_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Cell outputs:
+    // 900001: live DAO deposit (cell_type=1) in block 900010 (ts=1710000001000) for addr1 = 500 CKB
+    // 900002: dead DAO deposit (cell_type=1, status=1) consumed by tx2 for addr2 = 300 CKB
+    // 900003: live DAO withdrawing (cell_type=2, status=0) created in tx2 (ts=1710000002000)
+    // 900004: live xUDT cell (cell_type=15) in tx1 (ts=1710000001000) for addr1, udt_amount=150_000_000 (1.5)
+    // 900005: live xUDT cell (cell_type=15) in tx2 (ts=1710000002000) for addr2, udt_amount=250_000_000 (2.5)
+    // 900006: live normal CKB cell in tx2 for addr1 (100 CKB)
+    // 900007: live omiga_inscription cell (cell_type=14) in tx2 for addr1, cell_data LE 10000000000
+    sqlx::query(
+        "INSERT INTO cell_outputs (id, capacity, ckb_transaction_id, consumed_by_id, status, address_id, block_id, tx_hash, cell_index, cell_type, data_size, occupied_capacity, block_timestamp, type_hash, udt_amount, lock_script_id, type_script_id, created_at, updated_at) \
+         VALUES (900001, 50000000000, $1, NULL, 0, $4, $7, decode('cc00000000000000000000000000000000000000000000000000000000000001','hex'), 0, 1, 0, 0, 1710000001000, NULL, NULL, 1, NULL, now(), now()), \
+                (900002, 30000000000, $1, $2,   1, $5, $7, decode('cc00000000000000000000000000000000000000000000000000000000000001','hex'), 1, 1, 0, 0, 1710000001000, NULL, NULL, 1, NULL, now(), now()), \
+                (900003, 30000000000, $2, NULL, 0, $5, $8, decode('cc00000000000000000000000000000000000000000000000000000000000002','hex'), 0, 2, 0, 0, 1710000002000, NULL, NULL, 1, NULL, now(), now()), \
+                (900004, 14200000000, $1, NULL, 0, $4, $7, decode('cc00000000000000000000000000000000000000000000000000000000000001','hex'), 2, 15, 0, 0, 1710000001000, $9, 150000000, 1, $10, now(), now()), \
+                (900005, 14200000000, $2, NULL, 0, $5, $8, decode('cc00000000000000000000000000000000000000000000000000000000000002','hex'), 1, 15, 0, 0, 1710000002000, $9, 250000000, 1, $10, now(), now()), \
+                (900006, 10000000000, $2, NULL, 0, $4, $8, decode('cc00000000000000000000000000000000000000000000000000000000000002','hex'), 2, 0, 0, 0, 1710000002000, NULL, NULL, 1, NULL, now(), now()), \
+                (900007, 14200000000, $3, NULL, 0, $4, $6, decode('cc00000000000000000000000000000000000000000000000000000000000003','hex'), 0, 14, 16, 0, 1710000003000, $11, 10000000000, 1, NULL, now(), now())",
+    )
+    .bind(tx1_id)
+    .bind(tx2_id)
+    .bind(tx3_id)
+    .bind(a1_id)
+    .bind(a2_id)
+    .bind(b3_id)
+    .bind(b1_id)
+    .bind(b2_id)
+    .bind(x_th)
+    .bind(ts_x_id)
+    .bind(o_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO cell_data (cell_output_id, data) VALUES (900007, decode('00e40b54020000000000000000000000','hex'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // UDTs: published xUDT (900001) + Omiga inscription (900002, closed info)
+    sqlx::query(
+        "INSERT INTO udts (id, code_hash, hash_type, args, type_hash, full_name, symbol, decimal, udt_type, published, total_amount, block_timestamp, created_at, updated_at) \
+         VALUES ($1, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', decode('a1','hex'), $2, 'CSV XUDT', 'CX', 8, 5, true, 400000000, 1710000001000, now(), now()), \
+                ($3, decode('0303030303030303030303030303030303030303030303030303030303030303','hex'), 'type', decode('a2','hex'), $4, 'CSV Omiga', 'CO', 0, 4, true, 10000000000, 1710000003000, now(), now())",
+    )
+    .bind(udt_x_id)
+    .bind(x_th)
+    .bind(udt_o_id)
+    .bind(o_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO omiga_inscription_infos (id, code_hash, hash_type, args, decimal, name, symbol, udt_hash, mint_status, udt_id, type_hash, created_at, updated_at) \
+         VALUES (900001, decode('0303030303030303030303030303030303030303030303030303030303030303','hex'), 'type', decode('a2','hex'), 0, 'CSV Omiga', 'CO', $1, 1, $2, decode($3,'hex'), now(), now())",
+    )
+    .bind(o_th)
+    .bind(udt_o_id)
+    .bind(o_info_th_hex)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES ($1, $3), ($1, $4), ($2, $5)",
+    )
+    .bind(udt_x_id)
+    .bind(udt_o_id)
+    .bind(tx1_id)
+    .bind(tx2_id)
+    .bind(tx3_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Map BOTH addr1 and addr2 to the same BTC owner to verify merge_with_owner=true
+    sqlx::query(
+        "INSERT INTO bitcoin_addresses (id, address_hash, created_at, updated_at) VALUES ($1, $2, now(), now())",
+    )
+    .bind(btc_addr_id)
+    .bind(btc_owner.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bitcoin_address_mappings (id, bitcoin_address_id, ckb_address_id, created_at, updated_at) \
+         VALUES (900001, $1, $2, now(), now()), (900002, $1, $3, now(), now())",
+    )
+    .bind(btc_addr_id)
+    .bind(a1_id)
+    .bind(a2_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // NFT collection + transfers (one mint with NULL from_id in tx1, one transfer in tx2)
+    sqlx::query(
+        "INSERT INTO token_collections (id, standard, name, description, icon_url, items_count, holders_count, symbol, verified, type_script_id, sn, tags, created_at, updated_at) \
+         VALUES ($1, 'm_nft', 'CSV Coll', 'd', '', 1, 1, 'CC', true, $2, 'csv-sn-900', '{}', now(), now())",
+    )
+    .bind(coll_id)
+    .bind(ts_x_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_items (id, collection_id, token_id, name, icon_url, owner_id, metadata_url, status, type_script_id, created_at, updated_at) \
+         VALUES ($1, $2, 42, 'Item 42', '', $3, '', 1, $4, now(), now())",
+    )
+    .bind(item_id)
+    .bind(coll_id)
+    .bind(a1_id)
+    .bind(ts_x_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_transfers (id, item_id, from_id, to_id, transaction_id, action, created_at, updated_at) \
+         VALUES (900001, $1, NULL, $2, $4, 1, now(), now()), (900002, $1, $2, $3, $5, 0, now(), now())",
+    )
+    .bind(item_id)
+    .bind(a1_id)
+    .bind(a2_id)
+    .bind(tx1_id)
+    .bind(tx2_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Blocks CSV: range filter + Miner populated + DESC order
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(
+                "/api/v1/blocks/download_csv?start_number=900010&end_number=900011",
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 3, "blocks csv lines: {body}");
+    assert!(lines[1].starts_with("900011,1,1710000002000,200.0,"));
+    assert!(lines[1].contains(miner2), "missing miner2: {}", lines[1]);
+    assert!(lines[2].starts_with("900010,2,1710000001000,100.0,"));
+    assert!(lines[2].contains(miner1), "missing miner1: {}", lines[2]);
+
+    // Blocks CSV by start_date / end_date
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(
+                "/api/v1/blocks/download_csv?start_date=1710000002000&end_date=1710000002000",
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body.lines().count(), 2, "date filtered blocks: {body}");
+    assert!(body.contains("900011"));
+
+    // 2. Address transactions CSV (collection route ?id=... + range filter + CKB & UDT rows)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(&format!(
+                "/api/v1/address_transactions/download_csv?id={addr1}&start_number=900010&end_number=900010"
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    // tx1 has 1 DAO deposit (CKB unit = 500 CKB) + 1 xUDT cell (CX unit = 1.5)
+    assert_eq!(lines.len(), 3, "addr csv lines: {body}");
+    assert!(body.contains(",CKB,PAYMENT RECEIVED,/,500.0,500.0,0.001,"));
+    assert!(body.contains(",CX,PAYMENT RECEIVED,/,1.5,1.5,/,"));
+
+    // 3. Contract transactions CSV (range via start_number/end_number + mapped Method)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(
+                "/api/v1/contract_transactions/download_csv?start_number=900011&end_number=900011",
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "contract csv lines: {body}");
+    assert!(lines[1].contains(",Withdraw Request,300.0,CKB,0.002,"));
+
+    // 4. DAO depositors CSV (historical cell_outputs_live + withdrawing consumed deposit cell)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(
+                "/api/v1/dao_depositors/download_csv?start_number=900010&end_number=900011",
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // addr1 has 500 CKB live deposit (NOT addresses.dao_deposit=999999999999!); addr2 has 300 CKB withdrawing
+    assert!(body.contains(&format!("{addr1},500.0")), "dao csv: {body}");
+    assert!(body.contains(&format!("{addr2},300.0")), "dao csv: {body}");
+    assert!(!body.contains("9999.99999999"), "should not read addresses.dao_deposit: {body}");
+
+    // Narrow range to block 900011 only -> only withdrawing cell (addr2, 300.0)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(
+                "/api/v1/dao_depositors/download_csv?start_number=900011&end_number=900011",
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!body.contains(addr1), "narrow dao csv should exclude addr1: {body}");
+    assert!(body.contains(&format!("{addr2},300.0")), "narrow dao csv: {body}");
+
+    // 5. xUDT / UDT / fungible_tokens CSV (range filter + Method + symbol + scaled amount)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(&format!(
+                "/api/v1/xudts/download_csv?id={x_th}&start_number=900011&end_number=900011"
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "xudt csv: {body}");
+    assert!(
+        lines[1].contains(&format!(",PAYMENT RECEIVED,CX,2.5,{addr2},")),
+        "xudt row: {}",
+        lines[1]
+    );
+
+    // 6. Omiga inscription CSV (status=closed + range filter + mint + LE mint_limit)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(&format!(
+                "/api/v1/omiga_inscriptions/download_csv?id=0x{o_info_th_hex}&status=closed&start_number=900012&end_number=900012"
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "omiga csv: {body}");
+    assert!(
+        lines[1].contains(",mint,CO,10000000000,"),
+        "omiga row: {}",
+        lines[1]
+    );
+
+    // 7. xUDT snapshot CSV: unmerged (2 rows sorted DESC: 2.5 then 1.5) vs merge_with_owner=true (1 merged BTC owner row: 4.0)
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(&format!(
+                "/api/v1/xudts/snapshot?id={x_th}&number=900011"
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 3, "snapshot unmerged: {body}");
+    assert!(lines[1].contains(&format!(",{addr2},2.5")), "row1: {}", lines[1]);
+    assert!(lines[2].contains(&format!(",{addr1},1.5")), "row2: {}", lines[2]);
+
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v1(&format!(
+                "/api/v1/xudts/snapshot?id={x_th}&number=900011&merge_with_owner=true"
+            )))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "snapshot merged: {body}");
+    assert!(lines[0].contains(",Owner,Amount"));
+    assert!(lines[1].contains(&format!(",{btc_owner},4.0")), "merged row: {}", lines[1]);
+
+    // 8. V2 NFT transfers CSV: collection_id by sn + range filter + "/" for NULL from_id
+    let (st, body) = text(
+        app.clone()
+            .oneshot(get_csv_v2(
+                "/api/v2/nft/transfers/download_csv?collection_id=csv-sn-900&start_number=900010&end_number=900010",
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 2, "nft csv: {body}");
+    assert!(
+        lines[1].contains(&format!(",42,Mint,/,{addr1},0.001,")),
+        "nft row: {}",
+        lines[1]
+    );
+
+    // Cleanup all temporary rows
+    for q in [
+        "DELETE FROM token_transfers WHERE id IN (900001, 900002)",
+        "DELETE FROM token_items WHERE id = 900001",
+        "DELETE FROM token_collections WHERE id = 900001",
+        "DELETE FROM bitcoin_address_mappings WHERE id IN (900001, 900002)",
+        "DELETE FROM bitcoin_addresses WHERE id = 900001",
+        "DELETE FROM omiga_inscription_infos WHERE id = 900001",
+        "DELETE FROM udt_transactions WHERE udt_id IN (900001, 900002)",
+        "DELETE FROM udts WHERE id IN (900001, 900002)",
+        "DELETE FROM dao_events WHERE id IN (900001, 900002)",
+        "DELETE FROM cell_data WHERE cell_output_id IN (900001, 900002, 900003, 900004, 900005, 900006, 900007)",
+        "DELETE FROM cell_outputs WHERE id IN (900001, 900002, 900003, 900004, 900005, 900006, 900007)",
+        "DELETE FROM account_books WHERE id IN (900001, 900002, 900003)",
+        "DELETE FROM ckb_transactions WHERE id IN (900001, 900002, 900003)",
+        "DELETE FROM blocks WHERE id IN (900001, 900002, 900003)",
+        "DELETE FROM addresses WHERE id IN (900001, 900002)",
+        "DELETE FROM type_scripts WHERE id = 900001",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
 }

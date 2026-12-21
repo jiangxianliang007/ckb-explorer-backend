@@ -44,6 +44,7 @@ async fn rpc_server(result: serde_json::Value) -> MockServer {
 const BLOCK_HASH: &str = "0xabababababababababababababababababababababababababababababababab";
 const TX_HASH: &str = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 const TYPE_HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+const XUDT_TYPE_HASH: &str = "0x2222222222222222222222222222222222222222222222222222222222222222";
 const LOCK_HASH: &str = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const SEED_ADDR: &str =
     "ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h";
@@ -216,6 +217,7 @@ async fn all_routes_against_seeded_pg() {
         format!("/api/v1/block_transactions/{BLOCK_HASH}"),
         format!("/api/v1/addresses/{LOCK_HASH}"),
         format!("/api/v1/address_transactions/{LOCK_HASH}"),
+        format!("/api/v1/address_transactions/download_csv?id={LOCK_HASH}"),
         format!("/api/v1/address_transactions/{LOCK_HASH}/download_csv"),
         format!("/api/v1/address_dao_transactions/{LOCK_HASH}"),
         format!("/api/v1/address_udt_transactions/{LOCK_HASH}"),
@@ -251,8 +253,8 @@ async fn all_routes_against_seeded_pg() {
         "/api/v1/xudts?page=1&page_size=10".into(),
         format!("/api/v1/xudts/{TYPE_HASH}"),
         format!("/api/v1/xudts/download_csv?id={TYPE_HASH}"),
-        format!("/api/v1/xudts/snapshot?id={TYPE_HASH}&number=1"),
-        format!("/api/v1/xudts/snapshot?id={TYPE_HASH}&number=1&format=json"),
+        format!("/api/v1/xudts/snapshot?id={XUDT_TYPE_HASH}&number=1"),
+        format!("/api/v1/xudts/snapshot?id={XUDT_TYPE_HASH}&number=1&format=json"),
         "/api/v1/fungible_tokens?page=1&page_size=10".into(),
         format!("/api/v1/fungible_tokens/{TYPE_HASH}"),
         format!("/api/v1/fungible_tokens/download_csv?id={TYPE_HASH}"),
@@ -772,7 +774,7 @@ async fn all_routes_against_seeded_pg() {
             &app,
             v1(
                 "GET",
-                &format!("/api/v1/xudts/snapshot?id={TYPE_HASH}&number=1"),
+                &format!("/api/v1/xudts/snapshot?id={XUDT_TYPE_HASH}&number=1"),
                 None,
             ),
         )

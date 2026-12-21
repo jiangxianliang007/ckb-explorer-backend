@@ -249,6 +249,13 @@ impl Default for Config {
                 }
             }
         }
+        if let Ok(v) = env::var("QUERY_DEFAULT_LIMIT") {
+            if let Ok(n) = v.parse::<i64>() {
+                if n > 0 {
+                    cfg.query_default_limit = n;
+                }
+            }
+        }
         cfg
     }
 }

@@ -1,3 +1,4 @@
+use crate::csv_export::*;
 use crate::dbq::*;
 use crate::http::*;
 use crate::shaping::*;
@@ -1865,8 +1866,45 @@ async fn blocks_show(State(s): State<AppState>, Path(id): Path<String>) -> Respo
         Err(resp) => resp,
     }
 }
-async fn blocks_csv(State(s): State<AppState>, Query(_q): Query<Q>) -> Response {
-    let rows = all(&s, "SELECT number, block_hash, timestamp, reward, ckb_transactions_count FROM blocks ORDER BY number DESC LIMIT 10000").await;
+async fn blocks_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let range = CsvRange::from_query(&q);
+    let mut conds: Vec<String> = Vec::new();
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut idx = 1usize;
+    if let Some(v) = range.start_date {
+        conds.push(format!("timestamp >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_date {
+        conds.push(format!("timestamp <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.start_number {
+        conds.push(format!("number >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_number {
+        conds.push(format!("number <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    let where_sql = if conds.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", conds.join(" AND "))
+    };
+    let limit = s.cfg.query_default_limit.max(1);
+    params.push(int(limit));
+    // Match Rails `blocks.order(number: :desc).last(Settings.query_default_limit)`:
+    // ActiveRecord reverses ORDER BY (`number ASC LIMIT $limit`) and reverses the slice back to DESC.
+    let sql = format!(
+        "SELECT number, miner_hash, timestamp, reward, ckb_transactions_count FROM blocks{where_sql} ORDER BY number ASC LIMIT ${idx}"
+    );
+    let mut rows = all_bound(&s, &sql, &params).await;
+    rows.reverse();
     csv_response(
         "blocks.csv",
         &[
@@ -2991,40 +3029,234 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
         CC,
     )
 }
-async fn address_txs_csv(State(s): State<AppState>, Path(id): Path<String>) -> Response {
-    let a = match find_address(&s, &id).await {
-        Ok(a) => a,
+async fn address_txs_csv_query(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let id = q.get("id").cloned().unwrap_or_default();
+    address_txs_csv_impl(s, id, q).await
+}
+async fn address_txs_csv(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Q>,
+) -> Response {
+    address_txs_csv_impl(s, id, q).await
+}
+async fn address_txs_csv_impl(s: AppState, id: String, q: Q) -> Response {
+    let addrs = match find_addresses(&s, &id).await {
+        Ok(v) => v,
         Err(r) => return r,
     };
-    let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
-    let rows = all_bound(&s, "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee FROM ckb_transactions t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = $1 ORDER BY t.block_number DESC, t.tx_index DESC LIMIT 10000", &[int(aid)]).await;
-    let mut out_rows = Vec::new();
-    for r in &rows {
-        let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
-        let ins = one_bound(&s, "SELECT COALESCE(sum(co.capacity),0) AS s FROM cell_outputs co WHERE co.consumed_by_id = $1 AND co.address_id = $2", &[int(txid), int(aid)]).await;
-        let outs = one_bound(&s, "SELECT COALESCE(sum(co.capacity),0) AS s FROM cell_outputs co WHERE co.ckb_transaction_id = $1 AND co.address_id = $2", &[int(txid), int(aid)]).await;
-        let tin = outs
-            .as_ref()
-            .map(|x| shannon_to_ckb(&get_str(x, "s")))
-            .unwrap_or_else(|| "0.0".into());
-        let tout = ins
-            .as_ref()
-            .map(|x| shannon_to_ckb(&get_str(x, "s")))
-            .unwrap_or_else(|| "0.0".into());
-        let change_numeric: f64 = tin.parse().unwrap_or(0.0) - tout.parse().unwrap_or(0.0);
-        out_rows.push(vec![
-            get_str(r, "tx_hash"),
-            get_str(r, "block_number"),
-            get_str(r, "block_timestamp"),
-            "CKB".into(),
-            "Transfer".into(),
-            tin,
-            tout,
-            format!("{change_numeric}"),
-            shannon_to_ckb(&get_str(r, "transaction_fee")),
-            date_utc_ms(get_str(r, "block_timestamp").parse().unwrap_or(0)),
-        ]);
+    let aids: Vec<String> = addrs.iter().map(|a| get_str(a, "id")).collect();
+    let range = CsvRange::from_query(&q);
+    let mut conds = vec!["ab.address_id = ANY($1)".to_string()];
+    let mut params = vec![int_list(&aids)];
+    let mut idx = 2usize;
+    if let Some(v) = range.start_date {
+        conds.push(format!("t.block_timestamp >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
     }
+    if let Some(v) = range.end_date {
+        conds.push(format!("t.block_timestamp <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.start_number {
+        conds.push(format!("t.block_number >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_number {
+        conds.push(format!("t.block_number <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    let limit = s.cfg.query_default_limit.max(1);
+    params.push(int(limit));
+    let id_sql = format!(
+        "SELECT ab.ckb_transaction_id AS tx_id FROM account_books ab JOIN ckb_transactions t ON t.id = ab.ckb_transaction_id WHERE {} ORDER BY ab.block_number DESC NULLS LAST, ab.tx_index DESC NULLS LAST LIMIT ${idx}",
+        conds.join(" AND ")
+    );
+    let tx_id_rows = all_bound(&s, &id_sql, &params).await;
+    let mut tx_ids: Vec<String> = Vec::new();
+    let mut seen_tx_ids = std::collections::HashSet::new();
+    for r in &tx_id_rows {
+        let tid = get_str(r, "tx_id");
+        if !tid.is_empty() && seen_tx_ids.insert(tid.clone()) {
+            tx_ids.push(tid);
+        }
+    }
+
+    let mut out_rows = Vec::new();
+    if !tx_ids.is_empty() {
+        let txs = all_bound(
+            &s,
+            "SELECT id, tx_hash, block_number, block_timestamp, transaction_fee FROM ckb_transactions WHERE id = ANY($1) ORDER BY id DESC",
+            &[int_list(&tx_ids)],
+        )
+        .await;
+        let cell_params = [int_list(&tx_ids), int_list(&aids)];
+        let (in_cells, out_cells) = tokio::join!(
+            all_bound(
+                &s,
+                "SELECT id, consumed_by_id AS tx_id, capacity, cell_type, type_hash, udt_amount FROM cell_outputs WHERE consumed_by_id = ANY($1) AND address_id = ANY($2) ORDER BY id ASC",
+                &cell_params,
+            ),
+            all_bound(
+                &s,
+                "SELECT id, ckb_transaction_id AS tx_id, capacity, cell_type, type_hash, udt_amount FROM cell_outputs WHERE ckb_transaction_id = ANY($1) AND address_id = ANY($2) ORDER BY id ASC",
+                &cell_params,
+            ),
+        );
+
+        let is_udt_cell = |ct: &str| matches!(ct, "3" | "14" | "15" | "17" | "20" | "udt" | "omiga_inscription" | "xudt" | "xudt_compatible" | "ssri");
+        let is_dao_cell = |ct: &str| matches!(ct, "1" | "2" | "nervos_dao_deposit" | "nervos_dao_withdrawing");
+
+        let mut udt_hashes: Vec<String> = Vec::new();
+        let mut seen_hashes = std::collections::HashSet::new();
+        for c in in_cells.iter().chain(out_cells.iter()) {
+            let ct = get_str(c, "cell_type");
+            if is_udt_cell(&ct) {
+                let th = get_str(c, "type_hash");
+                if !th.is_empty() && seen_hashes.insert(th.clone()) {
+                    udt_hashes.push(th);
+                }
+            }
+        }
+        let mut udt_meta: std::collections::HashMap<String, (String, Option<i32>, bool)> =
+            std::collections::HashMap::new();
+        if !udt_hashes.is_empty() {
+            let urows = all_bound(
+                &s,
+                "SELECT type_hash, symbol, decimal, published FROM udts WHERE type_hash = ANY($1) AND published = true",
+                &[text_list(&udt_hashes)],
+            )
+            .await;
+            for u in urows {
+                let th = get_str(&u, "type_hash");
+                let sym = get_str(&u, "symbol");
+                let dec = u
+                    .get("decimal")
+                    .and_then(|v| match v {
+                        Value::Number(n) => n.as_i64().map(|x| x as i32),
+                        Value::String(s) => s.parse::<i32>().ok(),
+                        _ => None,
+                    });
+                udt_meta.insert(th, (sym, dec, true));
+            }
+        }
+
+        let mut in_by_tx: std::collections::HashMap<String, Vec<&Map<String, Value>>> =
+            std::collections::HashMap::new();
+        for c in &in_cells {
+            in_by_tx.entry(get_str(c, "tx_id")).or_default().push(c);
+        }
+        let mut out_by_tx: std::collections::HashMap<String, Vec<&Map<String, Value>>> =
+            std::collections::HashMap::new();
+        for c in &out_cells {
+            out_by_tx.entry(get_str(c, "tx_id")).or_default().push(c);
+        }
+
+        struct UnitAgg {
+            capacity: bigdecimal::BigDecimal,
+            udt_amount: bigdecimal::BigDecimal,
+        }
+        let aggregate_cells = |cells: &[&Map<String, Value>]| -> (Vec<String>, std::collections::HashMap<String, UnitAgg>) {
+            let mut order: Vec<String> = Vec::new();
+            let mut map: std::collections::HashMap<String, UnitAgg> = std::collections::HashMap::new();
+            for c in cells {
+                let ct = get_str(c, "cell_type");
+                let th = get_str(c, "type_hash");
+                let unit = if is_dao_cell(&ct) || !is_udt_cell(&ct) || th.is_empty() {
+                    "CKB".to_string()
+                } else {
+                    th
+                };
+                let cap = parse_big_decimal(&get_str(c, "capacity"));
+                let amt = parse_big_decimal(&get_str(c, "udt_amount"));
+                if let Some(agg) = map.get_mut(&unit) {
+                    agg.capacity += cap;
+                    agg.udt_amount += amt;
+                } else {
+                    order.push(unit.clone());
+                    map.insert(
+                        unit,
+                        UnitAgg {
+                            capacity: cap,
+                            udt_amount: amt,
+                        },
+                    );
+                }
+            }
+            (order, map)
+        };
+
+        for tx in &txs {
+            let txid = get_str(tx, "id");
+            let t_ins = in_by_tx.get(&txid).map(|v| v.as_slice()).unwrap_or(&[]);
+            let t_outs = out_by_tx.get(&txid).map(|v| v.as_slice()).unwrap_or(&[]);
+            let (in_order, in_map) = aggregate_cells(t_ins);
+            let (out_order, out_map) = aggregate_cells(t_outs);
+            let mut units: Vec<String> = Vec::new();
+            for u in in_order.into_iter().chain(out_order) {
+                if !units.contains(&u) {
+                    units.push(u);
+                }
+            }
+            let has_ckb = units.iter().any(|u| u == "CKB");
+            let fee = shannon_to_ckb(&get_str(tx, "transaction_fee"));
+            let ts_str = get_str(tx, "block_timestamp");
+            let dt = date_utc_ms(ts_str.parse().unwrap_or(0));
+            let tx_hash = get_str(tx, "tx_hash");
+            let block_no = get_str(tx, "block_number");
+
+            for (i, unit) in units.iter().enumerate() {
+                let (token, data) = if unit == "CKB" {
+                    (
+                        "CKB".to_string(),
+                        build_ckb_data(
+                            in_map.get(unit).map(|a| &a.capacity),
+                            out_map.get(unit).map(|a| &a.capacity),
+                        ),
+                    )
+                } else {
+                    let (sym, dec, pub_flag) = udt_meta
+                        .get(unit)
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), None, false));
+                    (
+                        udt_token_label(pub_flag, &sym, unit),
+                        build_udt_data(
+                            in_map.get(unit).map(|a| &a.udt_amount),
+                            out_map.get(unit).map(|a| &a.udt_amount),
+                            dec,
+                        ),
+                    )
+                };
+                let display_fee = if has_ckb {
+                    units.len() == 1 || unit == "CKB"
+                } else {
+                    i == 0
+                };
+                out_rows.push(vec![
+                    tx_hash.clone(),
+                    block_no.clone(),
+                    ts_str.clone(),
+                    token,
+                    data.method.to_string(),
+                    data.token_in,
+                    data.token_out,
+                    data.balance_diff,
+                    if display_fee {
+                        fee.clone()
+                    } else {
+                        "/".to_string()
+                    },
+                    dt.clone(),
+                ]);
+            }
+        }
+    }
+
     csv_response(
         "ckb_transactions.csv",
         &[
@@ -3946,17 +4178,81 @@ async fn dao_depositors(State(s): State<AppState>, Query(_q): Query<Q>) -> Respo
         .collect();
     json(v1_list_no_meta(items, "dao_depositor"))
 }
-async fn dao_depositors_csv(State(s): State<AppState>) -> Response {
-    let rows = all(&s, "SELECT address_hash, dao_deposit FROM addresses WHERE dao_deposit > 0 ORDER BY dao_deposit DESC LIMIT 50000").await;
+async fn dao_depositors_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let range = CsvRange::from_query(&q);
+    let (start_date, end_date) = extract_dao_dates(&s, &range).await;
+
+    let build_ts_filter = |alias: &str| -> (String, Vec<ckb_explorer_core::db::Bound>) {
+        let mut conds: Vec<String> = Vec::new();
+        let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+        let mut idx = 1usize;
+        if let Some(v) = start_date {
+            conds.push(format!("{alias}.block_timestamp >= ${idx}"));
+            params.push(int(v));
+            idx += 1;
+        }
+        if let Some(v) = end_date {
+            conds.push(format!("{alias}.block_timestamp <= ${idx}"));
+            params.push(int(v));
+        }
+        let clause = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", conds.join(" AND "))
+        };
+        (clause, params)
+    };
+
+    let (dep_ts_sql, dep_params) = build_ts_filter("co");
+    let dep_sql = format!(
+        "SELECT a.address_hash, COALESCE(SUM(co.capacity), 0)::text AS total_cap \
+         FROM cell_outputs_live co \
+         JOIN addresses a ON a.id = co.address_id::bigint \
+         WHERE co.cell_type = 1{dep_ts_sql} \
+         GROUP BY a.address_hash"
+    );
+
+    let (wd_ts_sql, wd_params) = build_ts_filter("w");
+    let wd_sql = format!(
+        "SELECT a.address_hash, COALESCE(SUM(dep.capacity), 0)::text AS total_cap \
+         FROM cell_outputs dep \
+         JOIN addresses a ON a.id = dep.address_id::bigint \
+         WHERE dep.cell_type = 1 \
+           AND dep.consumed_by_id IN ( \
+               SELECT DISTINCT w.ckb_transaction_id \
+               FROM cell_outputs_live w \
+               WHERE w.cell_type = 2{wd_ts_sql} \
+           ) \
+         GROUP BY a.address_hash"
+    );
+
+    let (dep_rows, wd_rows) = tokio::join!(
+        all_bound(&s, &dep_sql, &dep_params),
+        all_bound(&s, &wd_sql, &wd_params),
+    );
+
+    let mut order: Vec<String> = Vec::new();
+    let mut totals: std::collections::HashMap<String, bigdecimal::BigDecimal> =
+        std::collections::HashMap::new();
+    for r in dep_rows.iter().chain(wd_rows.iter()) {
+        let addr = get_str(r, "address_hash");
+        let cap = parse_big_decimal(&get_str(r, "total_cap"));
+        if let Some(existing) = totals.get_mut(&addr) {
+            *existing += cap;
+        } else {
+            order.push(addr.clone());
+            totals.insert(addr, cap);
+        }
+    }
+
     csv_response(
         "dao_depositors.csv",
         &["Address", "Capacity"],
-        rows.iter()
-            .map(|r| {
-                vec![
-                    get_str(r, "address_hash"),
-                    shannon_to_ckb(&get_str(r, "dao_deposit")),
-                ]
+        order
+            .into_iter()
+            .map(|addr| {
+                let cap = totals.get(&addr).cloned().unwrap_or_default();
+                vec![addr, shannon_bd_to_ckb(&cap)]
             })
             .collect(),
     )
@@ -4513,30 +4809,6 @@ pub(crate) fn epoch_secs(row: &Map<String, Value>, col: &str) -> String {
         }
     }
     "0".to_string()
-}
-fn shannon_to_ckb(v: &str) -> String {
-    let n: i128 = v.trim().parse().unwrap_or(0);
-    let neg = n < 0;
-    let a = n.abs();
-    let int_part = a / 100_000_000;
-    let frac = a % 100_000_000;
-    let mut s = format!("{int_part}.{frac:08}");
-    while s.ends_with('0') {
-        s.pop();
-    }
-    if s.ends_with('.') {
-        s.push('0');
-    }
-    if neg {
-        format!("-{s}")
-    } else {
-        s
-    }
-}
-fn date_utc_ms(ts_ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ts_ms)
-        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-        .unwrap_or_default()
 }
 async fn local_node_info(s: &AppState) -> Value {
     if let Some(cached) = s.cache_get("local_node_info").await {
@@ -5320,23 +5592,157 @@ async fn udt_holder_alloc(State(s): State<AppState>, Path(id): Path<String>) -> 
         "lock_hashes": lock_hashes,
     }))
 }
-async fn udt_csv_generic(s: AppState, id: String, filename: &str) -> Response {
-    if find_udt(&s, &id).await.is_none() {
+async fn udt_csv_generic(s: AppState, q: Q, filename: &str) -> Response {
+    let id = q.get("id").cloned().unwrap_or_default();
+    let Some(udt) = one_bound(
+        &s,
+        "SELECT * FROM udts WHERE type_hash = $1 AND published = true LIMIT 1",
+        &[txt(&id)],
+    )
+    .await
+    else {
         return udt_err();
+    };
+    let uid: i64 = get_str(&udt, "id").parse().unwrap_or(-1);
+    let type_hash = get_str(&udt, "type_hash");
+    let symbol = get_str(&udt, "symbol");
+    let decimal: Option<i32> = udt.get("decimal").and_then(|v| match v {
+        Value::Number(n) => n.as_i64().map(|x| x as i32),
+        Value::String(s) => s.parse::<i32>().ok(),
+        _ => None,
+    });
+    let unit = udt_token_label(true, &symbol, &type_hash);
+
+    let range = CsvRange::from_query(&q);
+    let mut conds = vec!["ut.udt_id = $1".to_string()];
+    let mut params = vec![int(uid)];
+    let mut idx = 2usize;
+    if let Some(v) = range.start_date {
+        conds.push(format!("t.block_timestamp >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
     }
-    let rows = all_bound(&s, "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id JOIN udts u ON u.id = ut.udt_id WHERE u.type_hash = $1 ORDER BY t.id DESC LIMIT 50000", &[txt(&id)]).await;
-    let is_omiga = filename.contains("inscription");
-    let header: &[&str] = if is_omiga {
-        &[
-            "Txn hash",
-            "Blockno",
-            "UnixTimestamp",
-            "Method",
-            "Token",
-            "Amount",
-            "date(UTC)",
-        ]
-    } else {
+    if let Some(v) = range.end_date {
+        conds.push(format!("t.block_timestamp <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.start_number {
+        conds.push(format!("t.block_number >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_number {
+        conds.push(format!("t.block_number <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    let limit = s.cfg.query_default_limit.max(1);
+    params.push(int(limit));
+
+    let sql = format!(
+        "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp \
+         FROM ckb_transactions t \
+         JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id \
+         WHERE {} \
+         ORDER BY t.block_timestamp DESC NULLS LAST, t.id DESC \
+         LIMIT ${idx}",
+        conds.join(" AND ")
+    );
+    let txs = all_bound(&s, &sql, &params).await;
+    let tx_ids: Vec<String> = txs.iter().map(|r| get_str(r, "id")).collect();
+
+    let mut out_rows = Vec::new();
+    if !tx_ids.is_empty() {
+        let cell_params = [int_list(&tx_ids), txt(&type_hash)];
+        let (in_cells, out_cells) = tokio::join!(
+            all_bound(
+                &s,
+                "SELECT co.consumed_by_id AS tx_id, a.address_hash, co.udt_amount \
+                 FROM cell_outputs co \
+                 JOIN addresses a ON a.id = co.address_id::bigint \
+                 WHERE co.consumed_by_id = ANY($1) \
+                   AND co.type_hash = $2 \
+                   AND co.cell_type IN (3, 14, 15, 17, 20) \
+                 ORDER BY co.id ASC",
+                &cell_params,
+            ),
+            all_bound(
+                &s,
+                "SELECT co.ckb_transaction_id AS tx_id, a.address_hash, co.udt_amount \
+                 FROM cell_outputs co \
+                 JOIN addresses a ON a.id = co.address_id::bigint \
+                 WHERE co.ckb_transaction_id = ANY($1) \
+                   AND co.type_hash = $2 \
+                   AND co.cell_type IN (3, 14, 15, 17, 20) \
+                 ORDER BY co.id ASC",
+                &cell_params,
+            ),
+        );
+
+        let mut in_by_tx: std::collections::HashMap<String, Vec<&Map<String, Value>>> =
+            std::collections::HashMap::new();
+        for c in &in_cells {
+            in_by_tx.entry(get_str(c, "tx_id")).or_default().push(c);
+        }
+        let mut out_by_tx: std::collections::HashMap<String, Vec<&Map<String, Value>>> =
+            std::collections::HashMap::new();
+        for c in &out_cells {
+            out_by_tx.entry(get_str(c, "tx_id")).or_default().push(c);
+        }
+
+        let group_by_addr = |cells: &[&Map<String, Value>]| -> (Vec<String>, std::collections::HashMap<String, bigdecimal::BigDecimal>) {
+            let mut order = Vec::new();
+            let mut map: std::collections::HashMap<String, bigdecimal::BigDecimal> =
+                std::collections::HashMap::new();
+            for c in cells {
+                let addr = get_str(c, "address_hash");
+                let amt = parse_big_decimal(&get_str(c, "udt_amount"));
+                if let Some(existing) = map.get_mut(&addr) {
+                    *existing += amt;
+                } else {
+                    order.push(addr.clone());
+                    map.insert(addr, amt);
+                }
+            }
+            (order, map)
+        };
+
+        for tx in &txs {
+            let txid = get_str(tx, "id");
+            let t_ins = in_by_tx.get(&txid).map(|v| v.as_slice()).unwrap_or(&[]);
+            let t_outs = out_by_tx.get(&txid).map(|v| v.as_slice()).unwrap_or(&[]);
+            let (in_order, in_map) = group_by_addr(t_ins);
+            let (out_order, out_map) = group_by_addr(t_outs);
+            let mut addrs: Vec<String> = Vec::new();
+            for a in in_order.into_iter().chain(out_order) {
+                if !addrs.contains(&a) {
+                    addrs.push(a);
+                }
+            }
+            let tx_hash = get_str(tx, "tx_hash");
+            let block_no = get_str(tx, "block_number");
+            let ts_str = get_str(tx, "block_timestamp");
+            let dt = date_utc_ms(ts_str.parse().unwrap_or(0));
+
+            for addr in addrs {
+                let data = build_udt_data(in_map.get(&addr), out_map.get(&addr), decimal);
+                out_rows.push(vec![
+                    tx_hash.clone(),
+                    block_no.clone(),
+                    ts_str.clone(),
+                    data.method.to_string(),
+                    unit.clone(),
+                    data.balance_diff,
+                    addr,
+                    dt.clone(),
+                ]);
+            }
+        }
+    }
+
+    csv_response(
+        filename,
         &[
             "Txn hash",
             "Blockno",
@@ -5346,39 +5752,169 @@ async fn udt_csv_generic(s: AppState, id: String, filename: &str) -> Response {
             "Amount",
             "Token From",
             "date(UTC)",
-        ]
+        ],
+        out_rows,
+    )
+}
+async fn omiga_csv_impl(s: AppState, q: Q) -> Response {
+    let id = q.get("id").cloned().unwrap_or_default();
+    let is_closed = q.get("status").map(|v| v.as_str()) == Some("closed");
+    let udt = if is_closed {
+        one_bound(
+            &s,
+            "SELECT u.*, oii.name AS oii_name, oii.symbol AS oii_symbol \
+             FROM udts u JOIN omiga_inscription_infos oii ON oii.udt_id = u.id \
+             WHERE oii.type_hash = ANY($1) AND oii.mint_status = 1 \
+             ORDER BY u.block_timestamp DESC LIMIT 1",
+            &[bytes_list(hash_bytea_variants(&id))],
+        )
+        .await
+    } else {
+        one_bound(
+            &s,
+            "SELECT u.*, oii.name AS oii_name, oii.symbol AS oii_symbol \
+             FROM udts u JOIN omiga_inscription_infos oii ON oii.udt_id = u.id \
+             WHERE u.type_hash = $1 OR oii.type_hash = ANY($2) \
+             ORDER BY u.block_timestamp DESC LIMIT 1",
+            &[txt(&id), bytes_list(hash_bytea_variants(&id))],
+        )
+        .await
     };
-    let mut out_rows = Vec::new();
-    for r in &rows {
-        let txid: i64 = get_str(r, "id").parse().unwrap_or(-1);
-        let amt = one_bound(&s, "SELECT COALESCE(sum(co.udt_amount),0) AS s FROM cell_outputs co WHERE co.ckb_transaction_id = $1", &[int(txid)]).await.map(|x| get_str(&x, "s")).unwrap_or_else(|| "0".into());
-        let from_addr = one_bound(&s, "SELECT encode(a.address_hash,'hex') AS h FROM cell_inputs ci JOIN cell_outputs co ON co.id = ci.previous_cell_output_id JOIN addresses a ON a.id = co.address_id::bigint WHERE ci.ckb_transaction_id = $1 ORDER BY ci.\"index\" ASC LIMIT 1", &[int(txid)]).await
-            .map(|x| String::from_utf8_lossy(&hex::decode(get_str(&x, "h")).unwrap_or_default()).to_string()).unwrap_or_default();
-        let mut row = vec![
-            get_str(r, "tx_hash"),
-            get_str(r, "block_number"),
-            get_str(r, "block_timestamp"),
-            "Transfer".into(),
-            id.clone(),
-            amt,
-        ];
-        if !is_omiga {
-            row.push(from_addr);
+    let Some(udt) = udt else {
+        return udt_err();
+    };
+    let uid: i64 = get_str(&udt, "id").parse().unwrap_or(-1);
+    let unit = {
+        let sym = get_str(&udt, "symbol");
+        if !sym.is_empty() {
+            sym
+        } else {
+            let fname = get_str(&udt, "full_name");
+            if !fname.is_empty() {
+                fname
+            } else {
+                get_str(&udt, "oii_name")
+            }
         }
-        row.push(date_utc_ms(
-            get_str(r, "block_timestamp").parse().unwrap_or(0),
-        ));
-        out_rows.push(row);
+    };
+
+    let range = CsvRange::from_query(&q);
+    let mut conds = vec!["ut.udt_id = $1".to_string()];
+    let mut params = vec![int(uid)];
+    let mut idx = 2usize;
+    if let Some(v) = range.start_date {
+        conds.push(format!("t.block_timestamp >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
     }
-    csv_response(filename, header, out_rows)
+    if let Some(v) = range.end_date {
+        conds.push(format!("t.block_timestamp <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.start_number {
+        conds.push(format!("t.block_number >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = range.end_number {
+        conds.push(format!("t.block_number <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    let limit = s.cfg.query_default_limit.max(1);
+    params.push(int(limit));
+
+    let sql = format!(
+        "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp \
+         FROM ckb_transactions t \
+         JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id \
+         WHERE {} \
+         ORDER BY t.block_timestamp DESC NULLS LAST, t.id DESC \
+         LIMIT ${idx}",
+        conds.join(" AND ")
+    );
+    let txs = all_bound(&s, &sql, &params).await;
+    let tx_ids: Vec<String> = txs.iter().map(|r| get_str(r, "id")).collect();
+
+    let mut out_rows = Vec::new();
+    if !tx_ids.is_empty() {
+        let tx_param = [int_list(&tx_ids)];
+        let (in_rows, out_cell_rows) = tokio::join!(
+            all_bound(
+                &s,
+                "SELECT DISTINCT consumed_by_id AS tx_id FROM cell_outputs WHERE consumed_by_id = ANY($1) AND cell_type = 14",
+                &tx_param,
+            ),
+            all_bound(
+                &s,
+                "SELECT co.ckb_transaction_id AS tx_id, COALESCE(cd.data, '\\x'::bytea) AS data \
+                 FROM cell_outputs co \
+                 LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+                 WHERE co.ckb_transaction_id = ANY($1) AND co.cell_type = 14 \
+                 ORDER BY co.id ASC",
+                &tx_param,
+            ),
+        );
+
+        let has_in: std::collections::HashSet<String> =
+            in_rows.into_iter().map(|r| get_str(&r, "tx_id")).collect();
+        let mut first_out_data: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for r in out_cell_rows {
+            first_out_data
+                .entry(get_str(&r, "tx_id"))
+                .or_insert_with(|| get_str(&r, "data"));
+        }
+
+        for tx in &txs {
+            let txid = get_str(tx, "id");
+            let has_inputs = has_in.contains(&txid);
+            let out_data = first_out_data.get(&txid);
+            let method = if !has_inputs && out_data.is_some() {
+                "mint"
+            } else if has_inputs && out_data.is_some() {
+                "rebase_mint"
+            } else {
+                "unknown"
+            };
+            let mint_limit = out_data
+                .map(|d| parse_omiga_mint_limit(d))
+                .unwrap_or_else(|| "0".into());
+            let ts_str = get_str(tx, "block_timestamp");
+            out_rows.push(vec![
+                get_str(tx, "tx_hash"),
+                get_str(tx, "block_number"),
+                ts_str.clone(),
+                method.to_string(),
+                unit.clone(),
+                mint_limit,
+                date_utc_ms(ts_str.parse().unwrap_or(0)),
+            ]);
+        }
+    }
+
+    csv_response(
+        "inscription_transactions.csv",
+        &[
+            "Txn hash",
+            "Blockno",
+            "UnixTimestamp",
+            "Method",
+            "Token",
+            "Amount",
+            "date(UTC)",
+        ],
+        out_rows,
+    )
 }
 async fn xudt_snapshot(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let type_hash = q.get("id").cloned().unwrap_or_default();
     let number: i64 = q.get("number").and_then(|v| v.parse().ok()).unwrap_or(-1);
-    let merge_owner = matches!(
-        q.get("merge_with_owner").map(|v| v.as_str()),
-        Some("true" | "1")
-    );
+    let merge_owner = q
+        .get("merge_with_owner")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+        .unwrap_or(false);
     let Some(block) = one_bound(
         &s,
         "SELECT * FROM blocks WHERE number = $1 LIMIT 1",
@@ -5390,29 +5926,79 @@ async fn xudt_snapshot(State(s): State<AppState>, Query(q): Query<Q>) -> Respons
     };
     let Some(udt) = one_bound(
         &s,
-        "SELECT * FROM udts WHERE type_hash = $1 AND published = true LIMIT 1",
+        "SELECT * FROM udts WHERE type_hash = $1 AND published = true AND udt_type IN (5, 6) LIMIT 1",
         &[txt(&type_hash)],
     )
     .await
     else {
         return udt_err();
     };
-    let ts_id = one_bound(
+    let Some(ts_row) = one_bound(
         &s,
         "SELECT id FROM type_scripts WHERE script_hash = $1 LIMIT 1",
         &[txt(&type_hash)],
     )
     .await
-    .map(|r| get_str(&r, "id"))
-    .unwrap_or_default();
+    else {
+        return udt_err();
+    };
+    let ts_id: i64 = get_str(&ts_row, "id").parse().unwrap_or(-1);
     let bts: i64 = get_str(&block, "timestamp").parse().unwrap_or(0);
-    let rows = all_bound(&s, "SELECT a.address_hash, SUM(co.udt_amount) AS amt FROM cell_outputs co JOIN addresses a ON a.id = co.address_id::bigint WHERE co.type_script_id = $1 AND co.block_timestamp <= $2 AND (co.consumed_block_timestamp IS NULL OR co.consumed_block_timestamp > $2) GROUP BY a.address_hash HAVING COALESCE(SUM(co.udt_amount),0) <> 0", &[int(ts_id.parse().unwrap_or(-1)), int(bts)]).await;
+    let sql = if merge_owner {
+        "SELECT COALESCE(NULLIF(convert_from(ba.address_hash, 'UTF8'), ''), convert_from(a.address_hash, 'UTF8')) AS owner, SUM(co.udt_amount)::text AS amt \
+         FROM cell_outputs co \
+         JOIN addresses a ON a.id = co.address_id::bigint \
+         LEFT JOIN bitcoin_address_mappings bam ON bam.ckb_address_id = a.id \
+         LEFT JOIN bitcoin_addresses ba ON ba.id = bam.bitcoin_address_id \
+         WHERE co.type_script_id = $1 \
+           AND co.block_timestamp <= $2 \
+           AND (co.consumed_block_timestamp IS NULL OR co.consumed_block_timestamp > $2) \
+         GROUP BY COALESCE(NULLIF(convert_from(ba.address_hash, 'UTF8'), ''), convert_from(a.address_hash, 'UTF8')) \
+         HAVING COALESCE(SUM(co.udt_amount), 0) <> 0 \
+         ORDER BY SUM(co.udt_amount) DESC"
+    } else {
+        "SELECT convert_from(a.address_hash, 'UTF8') AS owner, SUM(co.udt_amount)::text AS amt \
+         FROM cell_outputs co \
+         JOIN addresses a ON a.id = co.address_id::bigint \
+         WHERE co.type_script_id = $1 \
+           AND co.block_timestamp <= $2 \
+           AND (co.consumed_block_timestamp IS NULL OR co.consumed_block_timestamp > $2) \
+         GROUP BY a.address_hash \
+         HAVING COALESCE(SUM(co.udt_amount), 0) <> 0 \
+         ORDER BY SUM(co.udt_amount) DESC"
+    };
+    let rows = all_bound(&s, sql, &[int(ts_id), int(bts)]).await;
     let symbol = get_str(&udt, "symbol");
+    let decimal: Option<i32> = udt.get("decimal").and_then(|v| match v {
+        Value::Number(n) => n.as_i64().map(|x| x as i32),
+        Value::String(s) => s.parse::<i32>().ok(),
+        _ => None,
+    });
     let date = date_utc_ms(bts);
     let bnum = get_str(&block, "number");
     let bts_s = get_str(&block, "timestamp");
+    let fmt_amt = |raw: &str| {
+        let bd = parse_big_decimal(raw);
+        if let Some(d) = decimal {
+            parse_udt_amount(&bd, d)
+        } else {
+            format!("{} (raw)", bd.normalized().to_plain_string())
+        }
+    };
     if q.get("format").map(|v| v.as_str()) == Some("json") {
-        let items: Vec<Value> = rows.iter().map(|r| serde_json::json!({"Token Symbol": symbol, "Block Height": bnum, "UnixTimestamp": bts_s, "date(UTC)": date, if merge_owner { "Owner" } else { "CKB Address" }: get_str(r, "address_hash"), "Amount": get_str(r, "amt")})).collect();
+        let items: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "Token Symbol": symbol,
+                    "Block Height": bnum,
+                    "UnixTimestamp": bts_s,
+                    "date(UTC)": date,
+                    if merge_owner { "Owner" } else { "CKB Address" }: get_str(r, "owner"),
+                    "Amount": fmt_amt(&get_str(r, "amt")),
+                })
+            })
+            .collect();
         return json(Value::Array(items));
     }
     let header: &[&str] = if merge_owner {
@@ -5444,8 +6030,8 @@ async fn xudt_snapshot(State(s): State<AppState>, Query(q): Query<Q>) -> Respons
                     bnum.clone(),
                     bts_s.clone(),
                     date.clone(),
-                    get_str(r, "address_hash"),
-                    get_str(r, "amt"),
+                    get_str(r, "owner"),
+                    fmt_amt(&get_str(r, "amt")),
                 ]
             })
             .collect(),
@@ -5608,8 +6194,91 @@ async fn udt_verification_update(
     }
     json(Value::String("ok".into()))
 }
-async fn contract_txs_csv(State(s): State<AppState>) -> Response {
-    let rows = all(&s, "SELECT t.tx_hash, a.address_hash, t.block_number, t.block_timestamp, de.event_type, de.value, t.transaction_fee FROM dao_events de JOIN ckb_transactions t ON t.id = de.ckb_transaction_id JOIN addresses a ON a.id = de.address_id::bigint ORDER BY t.block_timestamp DESC LIMIT 50000").await;
+async fn contract_txs_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let range = CsvRange::from_query(&q);
+    let (start_date, end_date) = extract_dao_dates(&s, &range).await;
+
+    let mut conds = vec!["t.tags @> ARRAY['dao']::varchar[]".to_string()];
+    let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut idx = 1usize;
+    if let Some(v) = start_date {
+        conds.push(format!("t.block_timestamp >= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    if let Some(v) = end_date {
+        conds.push(format!("t.block_timestamp <= ${idx}"));
+        params.push(int(v));
+        idx += 1;
+    }
+    let limit = s.cfg.query_default_limit.max(1);
+    params.push(int(limit));
+    let tx_sql = format!(
+        "SELECT t.id, t.tx_hash, t.block_number, t.block_timestamp, t.transaction_fee \
+         FROM ckb_transactions_committed t \
+         WHERE {} \
+         ORDER BY t.block_timestamp DESC NULLS LAST, t.id DESC \
+         LIMIT ${idx}",
+        conds.join(" AND ")
+    );
+    let txs = all_bound(&s, &tx_sql, &params).await;
+    let tx_ids: Vec<String> = txs.iter().map(|r| get_str(r, "id")).collect();
+
+    let mut out_rows = Vec::new();
+    if !tx_ids.is_empty() {
+        let events = all_bound(
+            &s,
+            "SELECT de.ckb_transaction_id, de.event_type, de.value, a.address_hash \
+             FROM dao_events de \
+             JOIN addresses a ON a.id = de.address_id::bigint \
+             WHERE de.ckb_transaction_id = ANY($1) \
+               AND de.event_type IN (0, 2, 3) \
+             ORDER BY de.id ASC",
+            &[int_list(&tx_ids)],
+        )
+        .await;
+        let mut ev_by_tx: std::collections::HashMap<String, Vec<&Map<String, Value>>> =
+            std::collections::HashMap::new();
+        for ev in &events {
+            ev_by_tx
+                .entry(get_str(ev, "ckb_transaction_id"))
+                .or_default()
+                .push(ev);
+        }
+
+        for tx in &txs {
+            let txid = get_str(tx, "id");
+            let Some(tx_events) = ev_by_tx.get(&txid) else {
+                continue;
+            };
+            let tx_hash = get_str(tx, "tx_hash");
+            let block_no = get_str(tx, "block_number");
+            let ts_str = get_str(tx, "block_timestamp");
+            let fee = shannon_to_ckb(&get_str(tx, "transaction_fee"));
+            let dt = date_utc_ms(ts_str.parse().unwrap_or(0));
+
+            for ev in tx_events {
+                let method = match get_str(ev, "event_type").as_str() {
+                    "0" | "deposit_to_dao" => "Deposit",
+                    "2" | "withdraw_from_dao" => "Withdraw Request",
+                    "3" | "issue_interest" => "Withdraw Finalization",
+                    _ => continue,
+                };
+                out_rows.push(vec![
+                    tx_hash.clone(),
+                    get_str(ev, "address_hash"),
+                    block_no.clone(),
+                    ts_str.clone(),
+                    method.to_string(),
+                    shannon_to_ckb(&get_str(ev, "value")),
+                    "CKB".into(),
+                    fee.clone(),
+                    dt.clone(),
+                ]);
+            }
+        }
+    }
+
     csv_response(
         "contract_transactions.csv",
         &[
@@ -5623,24 +6292,7 @@ async fn contract_txs_csv(State(s): State<AppState>) -> Response {
             "TxnFee(CKB)",
             "date(UTC)",
         ],
-        rows.iter()
-            .map(|r| {
-                let method = enum_name("event_type", r.get("event_type").unwrap_or(&Value::Null))
-                    .map(|v| v.as_str().unwrap_or("").to_string())
-                    .unwrap_or_default();
-                vec![
-                    get_str(r, "tx_hash"),
-                    get_str(r, "address_hash"),
-                    get_str(r, "block_number"),
-                    get_str(r, "block_timestamp"),
-                    method,
-                    shannon_to_ckb(&get_str(r, "value")),
-                    "CKB".into(),
-                    shannon_to_ckb(&get_str(r, "transaction_fee")),
-                    date_utc_ms(get_str(r, "block_timestamp").parse().unwrap_or(0)),
-                ]
-            })
-            .collect(),
+        out_rows,
     )
 }
 
@@ -5745,28 +6397,13 @@ async fn omiga_show(
     udt_show_h(s, id, "omiga", q).await
 }
 async fn sudt_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    udt_csv_generic(
-        s,
-        q.get("id").cloned().unwrap_or_default(),
-        "udt_transactions.csv",
-    )
-    .await
+    udt_csv_generic(s, q, "udt_transactions.csv").await
 }
 async fn xudt_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    udt_csv_generic(
-        s,
-        q.get("id").cloned().unwrap_or_default(),
-        "xudt_transactions.csv",
-    )
-    .await
+    udt_csv_generic(s, q, "xudt_transactions.csv").await
 }
 async fn omiga_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    udt_csv_generic(
-        s,
-        q.get("id").cloned().unwrap_or_default(),
-        "inscription_transactions.csv",
-    )
-    .await
+    omiga_csv_impl(s, q).await
 }
 
 // ---------- router ----------
@@ -5780,6 +6417,7 @@ pub fn v1_router() -> Router<AppState> {
         .route("/transactions/{id}", get(tx_show))
         .route("/block_transactions/{id}", get(block_txs))
         .route("/addresses/{id}", get(address_show))
+        .route("/address_transactions/download_csv", get(address_txs_csv_query))
         .route("/address_transactions/{id}", get(addr_normal))
         .route(
             "/address_transactions/{id}/download_csv",

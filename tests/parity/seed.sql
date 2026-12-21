@@ -15,7 +15,8 @@ TRUNCATE account_books, address_udt_transactions, udt_transactions, cell_data, c
 INSERT INTO lock_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at)
 VALUES (1, decode('aabb','hex'), decode('0101010101010101010101010101010101010101010101010101010101010101','hex'), 'type', '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', now(), now());
 INSERT INTO type_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at)
-VALUES (1, decode('ccdd','hex'), decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', '0x1111111111111111111111111111111111111111111111111111111111111111', now(), now());
+VALUES (1, decode('ccdd','hex'), decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', '0x1111111111111111111111111111111111111111111111111111111111111111', now(), now()),
+       (2, decode('eeff','hex'), decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', '0x2222222222222222222222222222222222222222222222222222222222222222', now(), now());
 
 INSERT INTO addresses (id, balance, address_hash, ckb_transactions_count, lock_hash, dao_deposit, interest, live_cells_count, mined_blocks_count, average_deposit_time, unclaimed_compensation, lock_script_id, balance_occupied, created_at, updated_at)
 VALUES (1, 10000000000, 'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h', 1, decode('eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee','hex'), 500000000, 1000, 1, 1, 100, 100, 1, 6100000000, now(), now());
@@ -38,7 +39,8 @@ INSERT INTO header_dependencies (id, header_hash, ckb_transaction_id, "index") V
 INSERT INTO cell_dependencies (id, ckb_transaction_id, contract_cell_id) VALUES (1, 1, 1);
 
 INSERT INTO udts (id, code_hash, hash_type, args, type_hash, full_name, symbol, decimal, description, icon_file, operator_website, addresses_count, total_amount, udt_type, published, block_timestamp, issuer_address, ckb_transactions_count, email, created_at, updated_at)
-VALUES (1, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', decode('ccdd','hex'), '0x1111111111111111111111111111111111111111111111111111111111111111', 'Test Token', 'TT', 8, 'test udt', '', '', 1, 1000000, 0, true, 1700000000000, 'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h', 1, 'owner@example.com', now(), now());
+VALUES (1, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', decode('ccdd','hex'), '0x1111111111111111111111111111111111111111111111111111111111111111', 'Test Token', 'TT', 8, 'test udt', '', '', 1, 1000000, 0, true, 1700000000000, 'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h', 1, 'owner@example.com', now(), now()),
+       (2, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', decode('eeff','hex'), '0x2222222222222222222222222222222222222222222222222222222222222222', 'Test XUDT', 'TX', 8, 'test xudt', '', '', 1, 2000000, 5, true, 1700000000000, 'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqwpjry5z4tur6f5t7rq0s3g72aup40k9qy0h', 1, 'owner@example.com', now(), now());
 INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES (1, 1);
 INSERT INTO address_udt_transactions (ckb_transaction_id, address_id) VALUES (1, 1);
 INSERT INTO udt_accounts (id, udt_type, full_name, symbol, decimal, amount, published, code_hash, type_hash, address_id, udt_id, created_at, updated_at)
