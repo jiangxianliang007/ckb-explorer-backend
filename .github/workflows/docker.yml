@@ -13,6 +13,7 @@ on:
       - '.dockerignore'
       - '.github/workflows/docker.yml'
       - '.github/workflows/docker-pr-publish.yml'
+      - '.github/workflows/docker-pr-build.yml'
   push:
     branches: [main]
     tags: ['v*']
@@ -34,35 +35,9 @@ permissions:
 jobs:
   preview:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [api, diff-sidecar]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: ${{ matrix.target }}
-          platforms: linux/amd64
-          outputs: type=docker,dest=${{ runner.temp }}/image.tar
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.event.pull_request.head.sha }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: preview-${{ matrix.target }}
-          path: ${{ runner.temp }}/image.tar
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
+    uses: ./.github/workflows/docker-pr-build.yml
+    with:
+      sha: ${{ github.event.pull_request.head.sha }}
 
   docker:
     if: github.event_name != 'pull_request'
