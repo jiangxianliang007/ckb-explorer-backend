@@ -29,22 +29,15 @@ cargo build --release                                   # API binary: target/rel
 cargo build --release -p parity --bin diff-sidecar      # shadow comparison sidecar
 ```
 
-For containers, the multi-stage `Dockerfile` provides two independent runtime
-images:
+Build the backend image locally with `docker build --target api -t ckb-explorer-rust:local .`.
+For shadow comparisons, use the standalone sidecar binary built above.
 
-```bash
-docker build --target api -t ckb-explorer-rust:local .
-docker build --target diff-sidecar -t ckb-explorer-diff-sidecar:local .
-```
+GitHub Actions publishes one `linux/amd64` image to
+`ghcr.io/nervosnetwork/ckb-explorer-backend`. Main builds use `sha-<7-char-sha>`
+and `latest`. Version tags retain their release name. Successful PR previews use
+`pr-<number>-<7-char-sha>` and a rolling `pr-<number>` tag. Review PR changes
+before deploying a preview. Pin a digest for reproducible deployments.
 
-The GitHub Actions workflow builds both images for `linux/amd64` and
-`linux/arm64`, validates pull requests without publishing, and publishes to
-GHCR on pushes to `main` and version tags. Image names in this repository:
-
-- `ghcr.io/nervosnetwork/ckb-explorer-backend`
-- `ghcr.io/nervosnetwork/ckb-explorer-backend-diff-sidecar`
-
-Use a `sha-<commit>` tag or a digest for deployments; `latest` follows `main`.
 Package visibility is controlled in GHCR. The API image uses `/app` as its
 working directory and includes `config/settings.mainnet.yml` and
 `config/settings.testnet.yml`. Set `CKB_NET_MODE` to `mainnet` or `testnet`;
@@ -52,8 +45,7 @@ no settings volume is required for the bundled configuration. Inject deployment
 configuration and secrets as environment variables. If custom settings are
 needed to match the deployed Rails version, mount the corresponding file at
 `/app/config/settings.<CKB_NET_MODE>.yml`. The API listens on port 3001 by
-default in the image. The sidecar
-image binds to `0.0.0.0:4000` by default; both images run as a non-root user.
+default in the image. The container runs as a non-root user.
 For binary deployments, the systemd example below still applies.
 
 ## 2. Server layout

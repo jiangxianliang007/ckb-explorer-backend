@@ -5,8 +5,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY crates ./crates
 COPY tests/parity ./tests/parity
-RUN cargo build --locked --release -p ckb-explorer-rust -p parity \
-    --bin ckb-explorer-rust --bin diff-sidecar
+RUN cargo build --locked --release -p ckb-explorer-rust --bin ckb-explorer-rust
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \
@@ -23,9 +22,3 @@ ENV PORT=3001
 EXPOSE 3001
 ENTRYPOINT ["ckb-explorer-rust"]
 CMD ["api"]
-
-FROM runtime AS diff-sidecar
-COPY --from=builder /src/target/release/diff-sidecar /usr/local/bin/diff-sidecar
-EXPOSE 4000
-ENTRYPOINT ["diff-sidecar", "--bind", "0.0.0.0"]
-CMD ["--port", "4000"]
