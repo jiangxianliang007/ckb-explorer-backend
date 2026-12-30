@@ -49,10 +49,47 @@ pub struct Config {
     pub stablepp_pool_code_hash: Option<String>,
     pub nrc_721_factory_output_data_header: String,
     pub nrc_721_token_output_data_header: String,
+    pub single_use_lock_code_hash: String,
+    pub proposal_window: u64,
+    pub block_offset: u64,
+    pub hash_rate_statistical_interval: i64,
+    pub average_block_time_interval: i64,
 }
 
 fn unquote(v: &str) -> String {
-    v.trim().trim_matches('"').trim_matches('\'').to_string()
+    let s = v.trim();
+    if let Some(first) = s.chars().next() {
+        if first == '"' || first == '\'' {
+            let rest = &s[first.len_utf8()..];
+            let mut out = String::with_capacity(rest.len());
+            let mut escaped = false;
+            for ch in rest.chars() {
+                if first == '"' && escaped {
+                    out.push(ch);
+                    escaped = false;
+                    continue;
+                }
+                if first == '"' && ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == first {
+                    return out;
+                }
+                out.push(ch);
+            }
+            return out;
+        }
+    }
+    // Unquoted YAML scalar: strip inline `#` comment (at start or preceded by whitespace).
+    let mut prev_ws = true;
+    for (idx, ch) in s.char_indices() {
+        if ch == '#' && prev_ws {
+            return s[..idx].trim_end().to_string();
+        }
+        prev_ws = ch.is_whitespace();
+    }
+    s.to_string()
 }
 
 /// Minimal YAML subset parser for the legacy settings files:
@@ -156,6 +193,28 @@ pub fn parse_settings(text: &str, cfg: &mut Config) {
                     }
                     "nrc_721_token_output_data_header" if !v.is_empty() => {
                         cfg.nrc_721_token_output_data_header = unquote(v);
+                    }
+                    "single_use_lock_code_hash" if !v.is_empty() => {
+                        cfg.single_use_lock_code_hash = unquote(v);
+                    }
+                    "proposal_window" if !v.is_empty() => {
+                        if let Ok(n) = unquote(v).parse::<u64>() {
+                            cfg.proposal_window = n;
+                        }
+                    }
+                    "hash_rate_statistical_interval" if !v.is_empty() => {
+                        if let Ok(n) = unquote(v).parse::<i64>() {
+                            if n > 0 {
+                                cfg.hash_rate_statistical_interval = n;
+                            }
+                        }
+                    }
+                    "average_block_time_interval" if !v.is_empty() => {
+                        if let Ok(n) = unquote(v).parse::<i64>() {
+                            if n > 0 {
+                                cfg.average_block_time_interval = n;
+                            }
+                        }
                     }
                     "homepage_block_records_count" if !v.is_empty() => {
                         if let Ok(n) = unquote(v).parse::<i64>() {
@@ -402,6 +461,15 @@ impl Default for Config {
             },
             nrc_721_factory_output_data_header: "0x24ff5a9ab8c38d195ce2b4ea75ca8987".into(),
             nrc_721_token_output_data_header: "0x0ddeff3e8ee03cbf6a2c6920d05c381e".into(),
+            single_use_lock_code_hash:
+                "0x8290467a512e5b9a6b816469b0edabba1f4ac474e28ffdd604c2a7c76446bbaf".into(),
+            proposal_window: 10,
+            block_offset: env::var("BLOCK_OFFSET")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            hash_rate_statistical_interval: 900,
+            average_block_time_interval: 100,
         };
         load_settings_files(&mut cfg);
         // Legacy Rails allows overriding homepage block count via env.
@@ -474,6 +542,11 @@ mod tests {
             stablepp_pool_code_hash: None,
             nrc_721_factory_output_data_header: String::new(),
             nrc_721_token_output_data_header: String::new(),
+            single_use_lock_code_hash: String::new(),
+            proposal_window: 10,
+            block_offset: 0,
+            hash_rate_statistical_interval: 900,
+            average_block_time_interval: 100,
         }
     }
     #[test]
@@ -489,5 +562,37 @@ mod tests {
         assert_eq!(cfg.multisig_code_hash.as_deref(), Some("0xddd"));
         assert_eq!(cfg.homepage_block_records_count, 20);
         assert_eq!(cfg.query_default_limit, 500);
+    }
+
+    #[test]
+    fn strips_inline_yaml_comments_in_scalars_and_lists() {
+        let mut cfg = Config {
+            net_mode: "testnet".into(),
+            ..Default::default()
+        };
+        cfg.spore_cluster_code_hashes.clear();
+        cfg.spore_cell_code_hashes.clear();
+        cfg.xudt_compatible_code_hashes.clear();
+        let yaml = r#"
+spore_cluster1_code_hash: "0x0bbe709b7a6950424a314cffd79056c4789c716255250c21559922c6a12687c7" # tag: v2 preview
+spore_cell1_code_hash: '0x685a60219309029d01310311dba953d67029170ca4848a4ff638e57002130a0d' # tag: v2 preview
+proposal_window: 10 # blocks
+xudt_compatible_code_hashes:
+  - "0xcc9dc33ef234e14bc788c43a4848556a5fb16401a04662fc55db9bb201987037" # stable coin
+"#;
+        parse_settings(yaml, &mut cfg);
+        assert_eq!(
+            cfg.spore_cluster_code_hashes,
+            vec!["0x0bbe709b7a6950424a314cffd79056c4789c716255250c21559922c6a12687c7"]
+        );
+        assert_eq!(
+            cfg.spore_cell_code_hashes,
+            vec!["0x685a60219309029d01310311dba953d67029170ca4848a4ff638e57002130a0d"]
+        );
+        assert_eq!(
+            cfg.xudt_compatible_code_hashes,
+            vec!["0xcc9dc33ef234e14bc788c43a4848556a5fb16401a04662fc55db9bb201987037"]
+        );
+        assert_eq!(cfg.proposal_window, 10);
     }
 }

@@ -61,8 +61,12 @@ pub async fn load_ssri_udt_code_hashes(pool: &PgPool) -> HashSet<(String, String
     };
     let mut set = HashSet::with_capacity(rows.len());
     for row in rows {
-        let code_hash: Option<String> = row.try_get("code_hash").ok();
-        let hash_type: Option<String> = row.try_get("hash_type").ok();
+        let code_hash: Option<String> = row
+            .try_get::<Option<Vec<u8>>, _>("code_hash")
+            .ok()
+            .flatten()
+            .map(|b| crate::codecs::decode_hex_bytea(&b));
+        let hash_type: Option<String> = row.try_get("hash_type").ok().flatten();
         if let (Some(ch), Some(ht)) = (code_hash, hash_type) {
             set.insert((ch, ht));
         }
@@ -89,9 +93,10 @@ pub async fn import_pending_entries(
 
     let committed_rows = sqlx::query(
         "SELECT id, tx_hash, block_timestamp, confirmation_time \
-         FROM ckb_transactions_committed \
-         WHERE tx_hash = ANY($1)",
+         FROM ckb_transactions \
+         WHERE tx_status = $1 AND tx_hash = ANY($2)",
     )
+    .bind(TX_STATUS_COMMITTED)
     .bind(&all_tx_hashes_bytes)
     .fetch_all(&mut *conn)
     .await
@@ -114,7 +119,7 @@ pub async fn import_pending_entries(
             if conf_time.is_none() {
                 if let Some(bts) = block_ts {
                     let pool_ts = u64::from(entry.timestamp) as i64;
-                    let computed = bts.saturating_sub(pool_ts);
+                    let computed = bts.saturating_sub(pool_ts) / 1000;
                     sqlx::query(
                         "UPDATE ckb_transactions \
                          SET confirmation_time = $1, updated_at = NOW() \
@@ -164,11 +169,20 @@ pub async fn import_pending_entries(
         .collect()
     };
 
-    // 3. Parse all pending transactions.
+    // 3. Parse all pending transactions, deduplicating by tx_hash_hex (keeping the latest entry)
+    // so duplicate WS events in the same micro-batch cannot double-count account_books.income.
     let mut parsed_txs: Vec<ParsedPendingTx> = Vec::with_capacity(to_import_entries.len());
+    let mut seen_idx: HashMap<String, usize> = HashMap::with_capacity(to_import_entries.len());
     for entry in &to_import_entries {
         match parse_pool_tx_entry(entry, classifier, |th| omiga_set.contains(th)) {
-            Ok(p) => parsed_txs.push(p),
+            Ok(p) => {
+                if let Some(&existing_i) = seen_idx.get(&p.tx_hash_hex) {
+                    parsed_txs[existing_i] = p;
+                } else {
+                    seen_idx.insert(p.tx_hash_hex.clone(), parsed_txs.len());
+                    parsed_txs.push(p);
+                }
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "skipping malformed pool transaction");
             }
@@ -196,6 +210,26 @@ pub async fn import_parsed_pending_txs(
     let mut db_tx = sqlx::Connection::begin(&mut *conn)
         .await
         .context("failed to begin PG transaction for pending tx batch")?;
+
+    // 0. If any incoming pending tx was previously marked `rejected` (tx_status = 3) and re-entered
+    //    the mempool, delete the stale rejected row and its children first so (0, H) and (3, H) never coexist.
+    let incoming_hashes: Vec<&[u8]> = txs.iter().map(|p| p.tx_hash_bytes.as_slice()).collect();
+    let stale_rejected_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM ckb_transactions WHERE tx_status = $1 AND tx_hash = ANY($2)",
+    )
+    .bind(TX_STATUS_REJECTED)
+    .bind(&incoming_hashes)
+    .fetch_all(&mut *db_tx)
+    .await?;
+    if !stale_rejected_ids.is_empty() {
+        delete_tx_rows(
+            &mut db_tx,
+            &stale_rejected_ids,
+            CELL_STATUS_REJECTED,
+            TX_STATUS_REJECTED,
+        )
+        .await?;
+    }
 
     // 1. Upsert ckb_transactions (pending partition: tx_status = 0).
     let mut tx_id_map: HashMap<String, i64> = HashMap::with_capacity(txs.len());
@@ -351,7 +385,7 @@ pub async fn import_parsed_pending_txs(
             .bind(&udt_amt_bd)
             .bind(lock_script_id)
             .bind(type_script_id)
-            .bind(out.data_hash_bytes.as_deref())
+            .bind(out.data_hash_hex.as_deref().map(|s| s.as_bytes()))
             .fetch_one(&mut *db_tx)
             .await
             .context("failed to upsert pending cell_output")?;
@@ -845,10 +879,7 @@ async fn run_ws_loop(
             _ = shutdown_rx.changed() => break,
         };
         let (mut ws_stream, _) = match conn_res {
-            Ok(pair) => {
-                backoff_secs = 1;
-                pair
-            }
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::error!(ws_url = %ws_url, error = %err, retry_secs = backoff_secs, "CKB WebSocket connect failed");
                 tokio::select! {
@@ -875,7 +906,12 @@ async fn run_ws_loop(
         });
 
         if let Err(err) = ws_stream.send(Message::Text(sub_new.to_string().into())).await {
-            tracing::error!(error = %err, "failed to send new_transaction subscribe");
+            tracing::error!(error = %err, retry_secs = backoff_secs, "failed to send new_transaction subscribe");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = shutdown_rx.changed() => break,
+            }
+            backoff_secs = (backoff_secs * 2).min(30);
             continue;
         }
         if let Err(err) = ws_stream.send(Message::Text(sub_rej.to_string().into())).await {
@@ -912,6 +948,7 @@ async fn run_ws_loop(
                     };
                     match msg {
                         Message::Text(text) => {
+                            backoff_secs = 1;
                             // Capture subscription IDs from JSON-RPC responses (id=1 / id=2).
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                                 if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {
@@ -955,27 +992,40 @@ async fn run_ws_loop(
 async fn flush_batch(
     pool: &PgPool,
     classifier: &Arc<RwLock<CellClassifier>>,
-    pending_buf: &mut Vec<PoolTransactionEntry>,
-    rejected_buf: &mut Vec<RejectedTxEvent>,
+    event_buf: &mut Vec<PoolEvent>,
 ) {
-    if pending_buf.is_empty() && rejected_buf.is_empty() {
+    if event_buf.is_empty() {
         return;
     }
-    let pending_batch = std::mem::take(pending_buf);
-    let rejected_batch = std::mem::take(rejected_buf);
+    let events = std::mem::take(event_buf);
     let cls_snapshot = classifier.read().await.clone();
 
     let res = with_advisory_lock(pool, CKB_SYNCER_LOCK_NAME, |mut conn| async move {
         let mut imported = 0usize;
         let mut rejected = 0usize;
         let outcome = async {
-            if !pending_batch.is_empty() {
-                imported = import_pending_entries(&mut conn, &pending_batch, &cls_snapshot).await?;
-            }
-            for ev in &rejected_batch {
-                if mark_tx_rejected(&mut conn, ev).await? {
-                    rejected += 1;
+            // Preserve exact WS arrival order by batching only consecutive NewTransaction events
+            // so `rejected -> new_transaction` within the same 100ms window is never inverted!
+            let mut pending_run: Vec<PoolTransactionEntry> = Vec::new();
+            for ev in events {
+                match ev {
+                    PoolEvent::NewTransaction(e) => pending_run.push(*e),
+                    PoolEvent::RejectedTransaction(r) => {
+                        if !pending_run.is_empty() {
+                            imported +=
+                                import_pending_entries(&mut conn, &pending_run, &cls_snapshot)
+                                    .await?;
+                            pending_run.clear();
+                        }
+                        if mark_tx_rejected(&mut conn, &r).await? {
+                            rejected += 1;
+                        }
+                    }
                 }
+            }
+            if !pending_run.is_empty() {
+                imported +=
+                    import_pending_entries(&mut conn, &pending_run, &cls_snapshot).await?;
             }
             Ok((imported, rejected))
         }
@@ -1015,6 +1065,13 @@ pub async fn run_pool_syncer() -> Result<()> {
     let pool = PgPoolOptions::new()
         .max_connections(cfg.db_max_connections.max(4))
         .acquire_timeout(Duration::from_secs(10))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::Executor::execute(conn, "SET TIME ZONE 'UTC'; SET statement_timeout = 0;")
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&database_url)
         .await
         .context("failed to connect to PostgreSQL")?;
@@ -1067,9 +1124,8 @@ pub async fn run_pool_syncer() -> Result<()> {
         let _ = sig_tx.send(true);
     });
 
-    // Consumer loop: micro-batch events up to BATCH_SIZE or BATCH_FLUSH_MS.
-    let mut pending_buf: Vec<PoolTransactionEntry> = Vec::with_capacity(BATCH_SIZE);
-    let mut rejected_buf: Vec<RejectedTxEvent> = Vec::new();
+    // Consumer loop: micro-batch events up to BATCH_SIZE or BATCH_FLUSH_MS while preserving arrival order.
+    let mut event_buf: Vec<PoolEvent> = Vec::with_capacity(BATCH_SIZE);
     let mut flush_tick = tokio::time::interval(Duration::from_millis(BATCH_FLUSH_MS));
     let mut consumer_shutdown = shutdown_rx;
 
@@ -1078,37 +1134,28 @@ pub async fn run_pool_syncer() -> Result<()> {
             _ = consumer_shutdown.changed() => {
                 // Drain any already-queued events before exiting.
                 while let Ok(ev) = event_rx.try_recv() {
-                    match ev {
-                        PoolEvent::NewTransaction(e) => pending_buf.push(*e),
-                        PoolEvent::RejectedTransaction(r) => rejected_buf.push(r),
-                    }
+                    event_buf.push(ev);
                 }
-                flush_batch(&pool, &classifier, &mut pending_buf, &mut rejected_buf).await;
+                flush_batch(&pool, &classifier, &mut event_buf).await;
                 break;
             }
             maybe_ev = event_rx.recv() => {
                 match maybe_ev {
-                    Some(PoolEvent::NewTransaction(e)) => {
-                        pending_buf.push(*e);
-                        if pending_buf.len() >= BATCH_SIZE {
-                            flush_batch(&pool, &classifier, &mut pending_buf, &mut rejected_buf).await;
-                        }
-                    }
-                    Some(PoolEvent::RejectedTransaction(r)) => {
-                        rejected_buf.push(r);
-                        if rejected_buf.len() >= BATCH_SIZE {
-                            flush_batch(&pool, &classifier, &mut pending_buf, &mut rejected_buf).await;
+                    Some(ev) => {
+                        event_buf.push(ev);
+                        if event_buf.len() >= BATCH_SIZE {
+                            flush_batch(&pool, &classifier, &mut event_buf).await;
                         }
                     }
                     None => {
-                        flush_batch(&pool, &classifier, &mut pending_buf, &mut rejected_buf).await;
+                        flush_batch(&pool, &classifier, &mut event_buf).await;
                         break;
                     }
                 }
             }
             _ = flush_tick.tick() => {
-                if !pending_buf.is_empty() || !rejected_buf.is_empty() {
-                    flush_batch(&pool, &classifier, &mut pending_buf, &mut rejected_buf).await;
+                if !event_buf.is_empty() {
+                    flush_batch(&pool, &classifier, &mut event_buf).await;
                 }
             }
         }
