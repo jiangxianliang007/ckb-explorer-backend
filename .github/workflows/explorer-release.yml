@@ -45,7 +45,7 @@ jobs:
             sleep 30
           done
           tag="sha-${GITHUB_SHA:0:7}"
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:$tag"
+          image="ghcr.io/nervosnetwork/ckb-explorer-backend:$tag"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker pull "$image"
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" == "$GITHUB_SHA" ]]
@@ -80,7 +80,7 @@ jobs:
           tag = e['IMAGE_TAG']
           if tag != 'sha-'+e['GITHUB_SHA'][:7]:
               raise SystemExit('Image tag does not match release')
-          repo = 'ghcr.io/'+e['GITHUB_REPOSITORY'].lower()
+          repo = 'ghcr.io/nervosnetwork/ckb-explorer-backend'
           target = repo + ':' + tag
           base = e['BASE'].rstrip('/')
           url = urlsplit(base)
@@ -112,10 +112,16 @@ jobs:
                   raise Failure('Unexpected deployment')
               return d
           def image(d):
-              matches = [c for c in d['spec']['template']['spec']['containers'] if c['image'].startswith(repo)]
-              if len(matches)!=1 or not matches[0]['image'].startswith(repo+':'):
-                  raise Failure('Ambiguous or missing image')
-              return matches[0]['image']
+              # Kuboard matches prefixes. Reject ambiguous matches before any write.
+              spec = d['spec']['template']['spec']
+              containers = spec['containers'] + spec.get('initContainers', [])
+              matches = [c for c in containers if c['image'].startswith(repo)]
+              if len(matches) != 1 or matches[0] not in spec['containers']:
+                  raise Failure('Missing or ambiguous upstream image')
+              current = matches[0]['image']
+              if not re.fullmatch(re.escape(repo) + r':[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', current):
+                  raise Failure('Expected the upstream repository with a tag only')
+              return current
           def ready(d):
               n = d['spec']['replicas']
               s = d.get('status',{})
@@ -137,8 +143,10 @@ jobs:
                   print('Checking '+part,flush=True)
                   d = api(root+name)
                   if image(d)!=target:
-                      d = api('/api/cd.kuboard.cn/v4/update-image-tag',
+                      updated = api('/api/cd.kuboard.cn/v4/update-image-tag',
                               dict(cluster=e['CLUSTER'],kind='deployments',namespace=ns,name=name,images={repo:target}))
+                      if updated['metadata']['uid'] != d['metadata']['uid'] or image(updated) != target:
+                          raise Failure('Unexpected image update response')
                   end = time.monotonic()+600
                   stable = 0
                   while time.monotonic()<end:
