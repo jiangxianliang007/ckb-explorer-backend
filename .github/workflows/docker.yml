@@ -1,77 +1,218 @@
-name: Docker images
-
-on:
-  pull_request:
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/**'
-      - 'crates/**'
-      - 'config/**'
-      - 'tests/parity/**'
-      - 'Dockerfile'
-      - '.dockerignore'
-      - '.github/workflows/docker.yml'
+name: Explorer Testnet end-to-end
+'on':
   push:
-    branches: [main]
-    tags: ['v*']
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/**'
-      - 'crates/**'
-      - 'config/**'
-      - 'tests/parity/**'
-      - 'Dockerfile'
-      - '.dockerignore'
-      - '.github/workflows/docker.yml'
-  workflow_dispatch:
+    tags: ['v0.0.0-rc*']
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  docker:
-    runs-on: ubuntu-latest
+  build:
+    if: github.repository == 'jiangxianliang007/ckb-explorer-backend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: api
-            suffix: ''
-          - target: diff-sidecar
-            suffix: '-diff-sidecar'
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/metadata-action@v5
-        id: meta
         with:
-          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
-          tags: |
-            type=sha,format=long
-            type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
-          flavor: |
-            latest=false
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        uses: docker/login-action@v3
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require the deployed source tree
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v0\.0\.0-rc[0-9]+$ ]]
+          base=9421d03fde6a673e8f28bff79487919a6460461d
+          [[ "$(git rev-parse HEAD^)" == "$base" ]]
+          git diff --quiet "$base" HEAD -- . ':(exclude).github/workflows/docker.yml'
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish
+          password: ${{ github.token }}
+      - name: Publish only the backend image
+        id: publish
         uses: docker/build-push-action@v6
         with:
           context: .
-          target: ${{ matrix.target }}
+          target: api
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target }}
+          push: true
+          tags: ${{ steps.source.outputs.image }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,scope=api,mode=max
+      - name: Check anonymous GHCR access before touching Testnet
+        shell: bash
+        env:
+          IMAGE: ${{ steps.source.outputs.image }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          tmp=$(mktemp -d)
+          for delay in 0 10 20; do
+            sleep "$delay"
+            if docker --config "$tmp" pull --platform linux/amd64 "${IMAGE%:*}@$DIGEST"; then exit 0; fi
+          done
+          echo "::error::Cannot pull the fork image anonymously. No Deployment was changed."
+          exit 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    if: ${{ needs.build.result == 'success' }}
+    concurrency:
+      group: explorer-rollout-testnet
+      cancel-in-progress: false
+    outputs:
+      report: ${{ steps.roll.outputs.report }}
+    steps:
+      - id: roll
+        shell: python
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
+          BASE: ${{ secrets.KUBOARD_URL }}
+          CLUSTER: ${{ secrets.KUBOARD_CLUSTER_ID }}
+          CLIENT: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          KEY: ${{ secrets.KUBOARD_ACCESS_KEY }}
+        run: |
+          import json, os, re, time, urllib.request as http, urllib.error as err
+          from urllib.parse import urlsplit, quote
+          e = os.environ
+          if not re.fullmatch(r'refs/tags/v0\.0\.0-rc[0-9]+', e['GITHUB_REF']):
+              raise SystemExit('Invalid test tag')
+          ns = 'explorer-testnet'
+          repo = 'ghcr.io/nervosnetwork/ckb-explorer-backend'
+          original = repo + ':sha-9421d03fde6a673e8f28bff79487919a6460461d'
+          fork = 'ghcr.io/jiangxianliang007/ckb-explorer-backend'
+          if not re.fullmatch(r'sha256:[0-9a-f]{64}',e['DIGEST']):
+              raise SystemExit('Invalid digest')
+          target = fork + ':sha-' + e['GITHUB_SHA'][:7] + '@' + e['DIGEST']
+          base = e['BASE'].rstrip('/')
+          url = urlsplit(base)
+          if url.scheme != 'https' or not url.hostname or url.username or url.query or url.fragment:
+              raise SystemExit('Invalid endpoint')
+          if not all(e.get(x) for x in ('CLUSTER','CLIENT','SECRET','KEY')):
+              raise SystemExit('Missing credentials')
+          headers = {'Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
+                     'CF-Access-Client-Secret':e['SECRET'],'Kb-Access-Key':e['KEY']}
+          class NoRedirect(http.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          client = http.build_opener(NoRedirect)
+          class Failure(Exception): pass
+          def api(path, payload=None):
+              try:
+                  req = http.Request(base+path, json.dumps(payload).encode() if payload else None, headers)
+                  with client.open(req, timeout=12) as r:
+                      body = json.load(r)
+              except err.HTTPError as ex:
+                  raise Failure('HTTP '+str(ex.code)) from None
+              except Exception:
+                  raise Failure('Network or JSON error') from None
+              if not isinstance(body,dict) or body.get('code',200) != 200:
+                  raise Failure('API rejected request')
+              d = body.get('data',body)
+              if d['metadata']['name'] != name or d['metadata']['namespace'] != ns:
+                  raise Failure('Unexpected deployment')
+              return d
+          def image(d):
+              matches = [c for c in d['spec']['template']['spec']['containers'] if c['image'].startswith((repo, fork))]
+              if len(matches)!=1:
+                  raise Failure('Ambiguous or missing image')
+              return matches[0]['image']
+          def ready(d):
+              n = d['spec']['replicas']
+              s = d.get('status',{})
+              if s.get('observedGeneration',0) < d['metadata']['generation']: return False
+              if any(c.get('reason')=='ProgressDeadlineExceeded' and c.get('status')=='False'
+                     for c in s.get('conditions',[])): raise Failure('ProgressDeadlineExceeded')
+              return (n>0 and all(s.get(k,0)==n for k in ('replicas','updatedReplicas','readyReplicas','availableReplicas'))
+                      and not s.get('unavailableReplicas') and not s.get('terminatingReplicas'))
+          states = dict.fromkeys(['api','blocksyncer','worker'],'未执行')
+          root = '/k8s-api/'+quote(e['CLUSTER'],safe='')+'/apis/apps/v1/namespaces/'+ns+'/deployments/'
+          try:
+              for part in states:
+                  name = 'ckb-explorer-rust-'+part
+                  d = api(root+name)
+                  if d['spec'].get('paused') or not d['spec']['replicas']: raise Failure('Paused or scaled to zero')
+                  if image(d)!=original: raise Failure('Unexpected current image, stopping')
+                  if not ready(d): raise Failure('Not ready before test')
+              for part in states:
+                  name = 'ckb-explorer-rust-'+part
+                  print('Checking '+part,flush=True)
+                  d = api(root+name)
+                  if image(d)!=original or not ready(d) or d['spec'].get('paused'):
+                      raise Failure('Deployment changed before check')
+                  # Kuboard matches the old prefix and accepts the complete replacement image.
+                  result = api('/api/cd.kuboard.cn/v4/update-image-tag',
+                               dict(cluster=e['CLUSTER'],kind='deployments',namespace=ns,name=name,images={repo:target}))
+                  if image(result)!=target or result['metadata']['generation']<=d['metadata']['generation']:
+                      raise Failure('Unexpected template change')
+                  end = time.monotonic()+600
+                  stable = 0
+                  while time.monotonic()<end:
+                      current = api(root+name)
+                      if image(current)!=target: raise Failure('Image mismatch')
+                      if current['metadata']['uid']!=d['metadata']['uid']: raise Failure('Deployment replaced')
+                      if current['metadata']['generation']!=result['metadata']['generation']:
+                          raise Failure('Deployment changed during test')
+                      stable = stable+1 if ready(current) else 0
+                      if stable>=2: break
+                      time.sleep(10)
+                  else: raise Failure('Timeout 600s')
+                  n = current['spec']['replicas']
+                  states[part] = f'✅ {n}/{n} Ready'
+                  print(part, states[part])
+          except Exception as ex:
+              reason = str(ex) if isinstance(ex,Failure) else 'Unexpected response'
+              states[part] = '❌ '+reason
+              raise SystemExit(part+' '+reason)
+          finally:
+              with open(e['GITHUB_OUTPUT'],'a') as f:
+                  print('report='+' | '.join(k+' '+v for k,v in states.items()),file=f)
+  notify:
+    needs: [build, deploy]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Send Discord summary
+        shell: python
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          BUILD: ${{ needs.build.result }}
+          RESULT: ${{ needs.deploy.result }}
+          REPORT: ${{ needs.deploy.outputs.report }}
+        run: |
+          import json, os, time, re, urllib.request as http
+          e = os.environ
+          tag = e['GITHUB_REF_NAME']
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?',tag): tag = 'invalid'
+          network = 'testnet · E2E · sha-'+e['GITHUB_SHA'][:7]
+          result = e['RESULT'] if e['BUILD']=='success' else 'build '+e['BUILD']
+          title = '✅ 部署成功' if result=='success' else '⚠️ 未完成 · '+result
+          link = e['GITHUB_SERVER_URL']+'/'+e['GITHUB_REPOSITORY']+'/actions/runs/'+e['GITHUB_RUN_ID']
+          text = f"**Explorer {network} · {tag} · {title}**\n"+(e['REPORT'] or '无就绪报告')+'\n<'+link+'>'
+          hook = e['HOOK'].split('?')[0]
+          if not re.fullmatch(r'https://discord\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[\w.-]+',hook):
+              raise SystemExit('Check Discord webhook configuration')
+          payload = json.dumps({'content':text,'allowed_mentions':{'parse':[]}}).encode()
+          for delay in (0,3,8):
+              time.sleep(delay)
+              try:
+                  req = http.Request(hook+'?wait=true',payload,{'Content-Type':'application/json','User-Agent':'ExplorerCI/1.0'})
+                  with http.urlopen(req,timeout=12) as resp:
+                      if json.load(resp).get('id'): break
+              except Exception: pass
+          else: raise SystemExit('Discord delivery failed after 3 attempts')
