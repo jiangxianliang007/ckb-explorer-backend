@@ -44,7 +44,10 @@ jobs:
                       raw = resp.read(200000)
                       ray = resp.headers.get('cf-ray','')
                       reason = 'unclassified'
-                      if b'Cloudflare Access' in raw: reason='Cloudflare Access'
+                      cf_error = re.search(rb'(?i)error code:\s*(1[0-9]{3})\b',raw)
+                      if cf_error: reason='Cloudflare error '+cf_error[1].decode()
+                      elif not raw: reason='empty response'
+                      elif b'cloudflare access' in raw.lower(): reason='Cloudflare Access'
                       elif b'cloudflare' in raw.lower() and b'<html' in raw.lower(): reason='Cloudflare HTML'
                       elif resp.headers.get('cf-mitigated')=='challenge': reason='Cloudflare challenge'
                       elif 'cloudflareaccess.com' in resp.headers.get('Location',''): reason='Access login'
@@ -63,6 +66,11 @@ jobs:
                               if b'deployments' in low and b'get' in low: reason='JSON deployment read denied'
                               if b'accesskey' in low or b'access key' in low: reason='JSON access key restriction'
                               if b'cannot get resource' in low: reason='Kubernetes RBAC denied'
+                      if reason=='unclassified':
+                          mime=resp.headers.get_content_type()
+                          reason=mime if mime in ('text/html','text/plain','application/json','application/problem+json') else 'other response'
+                          for marker in (b'forbidden',b'access denied',b'blocked',b'cloudflare',b'country',b'not allowed',b'bot',b'authentication'):
+                              if marker in raw.lower(): reason+=' '+marker.decode()
                       print(label,'HTTP',code,reason,ray if re.fullmatch('[a-f0-9]+-[A-Z]{3}',ray) else '')
               except Exception:
                   print(label,'network or configuration error')
