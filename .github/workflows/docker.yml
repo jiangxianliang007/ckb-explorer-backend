@@ -31,7 +31,7 @@ jobs:
           class NoRedirect(http.HTTPRedirectHandler):
               def redirect_request(self,*args): return None
           client = http.build_opener(NoRedirect)
-          headers = {'Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
+          headers = {'User-Agent':'CKB-Explorer-Deploy/1.0 (GitHub Actions)','Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
                      'CF-Access-Client-Secret':e['SECRET'],'Kb-Access-Key':e['KEY']}
           def check(label, path):
               try:
@@ -179,7 +179,7 @@ jobs:
               raise SystemExit('Invalid endpoint')
           if not all(e.get(x) for x in ('CLUSTER','CLIENT','SECRET','KEY')):
               raise SystemExit('Missing credentials')
-          headers = {'Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
+          headers = {'User-Agent':'CKB-Explorer-Deploy/1.0 (GitHub Actions)','Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
                      'CF-Access-Client-Secret':e['SECRET'],'Kb-Access-Key':e['KEY']}
           class NoRedirect(http.HTTPRedirectHandler):
               def redirect_request(self,*args): return None
@@ -191,7 +191,9 @@ jobs:
                   with client.open(req, timeout=12) as r:
                       body = json.load(r)
               except err.HTTPError as ex:
-                  raise Failure('HTTP '+str(ex.code)) from None
+                  match = re.search(rb'(?i)error code:[ ]*(1[0-9]{3})',ex.read(2048)) if hasattr(ex.fp, 'read') else None
+                  suffix = ' Cloudflare '+match[1].decode() if match else ''
+                  raise Failure('HTTP '+str(ex.code)+suffix) from None
               except Exception:
                   raise Failure('Network or JSON error') from None
               if not isinstance(body,dict) or body.get('code',200) != 200:
