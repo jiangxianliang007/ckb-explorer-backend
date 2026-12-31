@@ -21,7 +21,8 @@ jobs:
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.path == '.github/workflows/docker.yml')
+       github.event.workflow_run.path == '.github/workflows/docker.yml' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
@@ -45,10 +46,12 @@ jobs:
               if (pr.state !== 'open' || pr.base.ref !== 'main' || !pr.head.repo)
                 return core.setFailed('Expected an open PR targeting main with an available source')
             } else {
-              // Fork runs can have an empty pull_requests array.
+              // Restrict automatic workflow_run publishing to same-repo PRs;
+              // external fork PRs require manual workflow_dispatch after review.
               const run = context.payload.workflow_run
               const source = run.head_repository
-              if (!source) return
+              if (!source || source.id !== context.payload.repository?.id)
+                return core.notice('Skipping automatic preview for external fork PR; use workflow_dispatch after review')
               const { data } = await github.rest.pulls.list({
                 ...context.repo, state: 'open', base: 'main',
                 head: source.owner.login + ':' + run.head_branch

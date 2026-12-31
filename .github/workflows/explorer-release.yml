@@ -4,8 +4,26 @@ name: Explorer release
     tags: ['v*']
 permissions: {}
 jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      network: ${{ steps.ref.outputs.network }}
+    steps:
+      - id: ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == nervosnetwork/ckb-explorer-backend ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || exit 1
+          if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then
+            echo "network=testnet" >> "$GITHUB_OUTPUT"
+          else
+            echo "network=mainnet" >> "$GITHUB_OUTPUT"
+          fi
   build_check:
     # This workflow only consumes images from a successful push of the tagged commit.
+    needs: validate
     runs-on: ubuntu-24.04
     timeout-minutes: 32
     permissions:
@@ -13,7 +31,7 @@ jobs:
       contents: read
       packages: read
     concurrency:
-      group: explorer-build-wait-${{ contains(github.ref_name, '-rc') && 'testnet' || 'mainnet' }}
+      group: explorer-build-wait-${{ needs.validate.outputs.network }}
       cancel-in-progress: true
     outputs:
       tag: ${{ steps.check.outputs.tag }}
@@ -51,12 +69,12 @@ jobs:
           [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" == "$GITHUB_SHA" ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
   deploy:
-    needs: build_check
+    needs: [validate, build_check]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     if: ${{ needs.build_check.result == 'success' }}
     concurrency:
-      group: explorer-rollout-${{ contains(github.ref_name, '-rc') && 'testnet' || 'mainnet' }}
+      group: explorer-rollout-${{ needs.validate.outputs.network }}
       cancel-in-progress: false
     outputs:
       report: ${{ steps.roll.outputs.report }}
@@ -114,7 +132,7 @@ jobs:
           def image(d):
               # Kuboard matches prefixes. Reject ambiguous matches before any write.
               spec = d['spec']['template']['spec']
-              containers = spec['containers'] + spec.get('initContainers', [])
+              containers = spec['containers'] + (spec.get('initContainers') or [])
               matches = [c for c in containers if c['image'].startswith(repo)]
               if len(matches) != 1 or matches[0] not in spec['containers']:
                   raise Failure('Missing or ambiguous upstream image')
@@ -168,7 +186,7 @@ jobs:
               with open(e['GITHUB_OUTPUT'],'a') as f:
                   print('report='+' | '.join(k+' '+v for k,v in states.items()),file=f)
   notify:
-    needs: [build_check, deploy]
+    needs: [validate, build_check, deploy]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -177,6 +195,7 @@ jobs:
         shell: python
         env:
           HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          VALIDATE: ${{ needs.validate.result }}
           BUILD: ${{ needs.build_check.result }}
           RESULT: ${{ needs.deploy.result }}
           REPORT: ${{ needs.deploy.outputs.report }}
@@ -186,7 +205,12 @@ jobs:
           tag = e['GITHUB_REF_NAME']
           if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?',tag): tag = 'invalid'
           network = 'Unknown' if tag=='invalid' else ('Testnet' if '-rc' in tag else 'Mainnet')
-          result = e['RESULT'] if e['BUILD']=='success' else e['BUILD']
+          if e['VALIDATE'] != 'success':
+              result = e['VALIDATE']
+          elif e['BUILD'] != 'success':
+              result = e['BUILD']
+          else:
+              result = e['RESULT']
           if result == 'success':
               title, color = '✅ 部署成功', 0x2ECC71
           elif result == 'failure':
