@@ -1,7 +1,7 @@
 name: Explorer release
 'on':
   push:
-    tags: ['v*']
+    tags: ['v0.0.0-rc*']
 permissions: {}
 jobs:
   build_check:
@@ -24,13 +24,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REPOSITORY" == nervosnetwork/ckb-explorer-backend ]]
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || exit 1
-          branch=main
+          [[ "$GITHUB_REPOSITORY" == jiangxianliang007/ckb-explorer-backend ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$ ]] || exit 1
+          branch=ci-sandbox
           deadline=$((SECONDS + 1800))
           while true; do
             ready=true
-            for workflow in docker.yml ci.yml; do
+            for workflow in docker.yml; do
               state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?event=push&branch=$branch&head_sha=$GITHUB_SHA&per_page=1" \
                 --jq '.workflow_runs[0] | if .status=="completed" then .conclusion else (.status // "waiting") end')
               echo "$workflow $state"
@@ -76,7 +76,7 @@ jobs:
           e = os.environ
           match = re.fullmatch(r'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?', e['GITHUB_REF'])
           if not match: raise SystemExit('Invalid release ref')
-          ns = 'explorer-' + ('testnet' if match[1] else 'mainnet')
+          ns = 'explorer-ci-sandbox'
           tag = e['IMAGE_TAG']
           if tag != 'sha-'+e['GITHUB_SHA'][:7]:
               raise SystemExit('Image tag does not match release')
@@ -175,7 +175,7 @@ jobs:
           e = os.environ
           tag = e['GITHUB_REF_NAME']
           if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?',tag): tag = 'invalid'
-          network = 'unknown' if tag=='invalid' else ('testnet' if '-rc' in tag else 'mainnet')
+          network = 'sandbox'
           result = e['RESULT'] if e['BUILD']=='success' else 'build '+e['BUILD']
           title = '✅ 部署成功' if result=='success' else '⚠️ 未完成 · '+result
           link = e['GITHUB_SERVER_URL']+'/'+e['GITHUB_REPOSITORY']+'/actions/runs/'+e['GITHUB_RUN_ID']
