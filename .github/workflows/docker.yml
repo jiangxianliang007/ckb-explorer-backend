@@ -275,15 +275,42 @@ jobs:
           e = os.environ
           tag = e['GITHUB_REF_NAME']
           if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?',tag): tag = 'invalid'
-          network = 'testnet · E2E · sha-'+e['GITHUB_SHA'][:7]
-          result = e['RESULT'] if e['BUILD']=='success' else 'build '+e['BUILD']
-          title = '✅ 部署成功' if result=='success' else '⚠️ 未完成 · '+result
-          link = e['GITHUB_SERVER_URL']+'/'+e['GITHUB_REPOSITORY']+'/actions/runs/'+e['GITHUB_RUN_ID']
-          text = f"**Explorer {network} · {tag} · {title}**\n"+(e['REPORT'] or '无就绪报告')+'\n<'+link+'>'
+          network = 'Testnet · E2E'
+          result = e['RESULT'] if e['BUILD']=='success' else e['BUILD']
+          if result == 'success':
+              title, color = '✅ 部署成功', 0x2ECC71
+          elif result == 'failure':
+              title = '❌ 部署失败' if e['BUILD']=='success' else '❌ 镜像构建失败'
+              color = 0xE74C3C
+          else:
+              title = '🟠 已取消' if result=='cancelled' else '🟠 已跳过'
+              color = 0xF39C12
+          repo = e['GITHUB_SERVER_URL']+'/'+e['GITHUB_REPOSITORY']
+          run = repo+'/actions/runs/'+e['GITHUB_RUN_ID']
+          sha = e['GITHUB_SHA']
+          rows = []
+          labels = {'api':'API','blocksyncer':'BlockSyncer','worker':'Worker'}
+          for item in e['REPORT'].split(' | '):
+              key, _, status = item.partition(' ')
+              if key not in labels: continue
+              if status.startswith(('✅ ', '❌ ')):
+                  icon, status = status.split(' ',1)
+              else:
+                  icon = '⚪'
+              rows.append(f"{icon} **{labels[key]}**　{status[:180]}")
+          if not rows:
+              rows.append('未执行部署' if e['BUILD']!='success' else '未收到组件状态，请查看运行日志。')
+          embed = {
+              'title': f'{title} · CKB Explorer · {network}',
+              'color': color,
+              'description': f'**版本**  `{tag}`　·　**提交**  [{sha[:7]}]({repo}/commit/{sha})',
+              'fields': [{'name':'组件状态', 'value':'\n'.join(rows)},
+                         {'name':'GitHub Actions', 'value':f'[查看运行日志 ↗]({run})'}],
+          }
           hook = e['HOOK'].split('?')[0]
           if not re.fullmatch(r'https://discord\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[\w.-]+',hook):
               raise SystemExit('Check Discord webhook configuration')
-          payload = json.dumps({'content':text,'allowed_mentions':{'parse':[]}}).encode()
+          payload = json.dumps({'embeds':[embed],'allowed_mentions':{'parse':[]}}).encode()
           for delay in (0,3,8):
               time.sleep(delay)
               try:
