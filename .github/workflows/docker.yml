@@ -1,13 +1,79 @@
 name: Explorer Testnet end-to-end
 'on':
   push:
+    branches: [ci/testnet-e2e]
     tags: ['v0.0.0-rc*']
 
 permissions: {}
 
 jobs:
+  preflight:
+    if: github.ref == 'refs/heads/ci/testnet-e2e' && github.repository == 'jiangxianliang007/ckb-explorer-backend'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Read-only Kuboard access check
+        shell: python
+        env:
+          BASE: ${{ secrets.KUBOARD_URL }}
+          CLUSTER: ${{ secrets.KUBOARD_CLUSTER_ID }}
+          CLIENT: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          KEY: ${{ secrets.KUBOARD_ACCESS_KEY }}
+        run: |
+          import os, json, re, urllib.request as http, urllib.error as err
+          from urllib.parse import urlsplit, quote
+          e = os.environ
+          base = e['BASE'].rstrip('/')
+          url = urlsplit(base)
+          if url.scheme!='https' or not url.hostname or url.username or url.query or url.fragment:
+              raise SystemExit('Invalid endpoint')
+          class NoRedirect(http.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          client = http.build_opener(NoRedirect)
+          headers = {'Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
+                     'CF-Access-Client-Secret':e['SECRET'],'Kb-Access-Key':e['KEY']}
+          def check(label, path):
+              try:
+                  try:
+                      resp = client.open(http.Request(base+path,headers=headers),timeout=15)
+                  except err.HTTPError as ex:
+                      resp = ex
+                  with resp:
+                      code = resp.code
+                      raw = resp.read(200000)
+                      ray = resp.headers.get('cf-ray','')
+                      reason = 'unclassified'
+                      if b'Cloudflare Access' in raw: reason='Cloudflare Access'
+                      elif b'cloudflare' in raw.lower() and b'<html' in raw.lower(): reason='Cloudflare HTML'
+                      elif resp.headers.get('cf-mitigated')=='challenge': reason='Cloudflare challenge'
+                      elif 'cloudflareaccess.com' in resp.headers.get('Location',''): reason='Access login'
+                      else:
+                          try: data=json.loads(raw)
+                          except ValueError: data=None
+                          if isinstance(data,dict):
+                              reason='JSON'
+                              obj=data.get('data',data)
+                              if code==200 and data.get('code',200)==200 and isinstance(obj,dict):
+                                  if label=='profile' or (obj.get('kind')=='Deployment' and obj.get('metadata',{}).get('name')=='ckb-explorer-rust-'+label):
+                                      print(label,'HTTP 200 verified')
+                                      return True
+                              low=raw.lower()
+                              if b'forbidden' in low or b'permission' in low: reason='JSON permission denied'
+                              if b'deployments' in low and b'get' in low: reason='JSON deployment read denied'
+                              if b'accesskey' in low or b'access key' in low: reason='JSON access key restriction'
+                              if b'cannot get resource' in low: reason='Kubernetes RBAC denied'
+                      print(label,'HTTP',code,reason,ray if re.fullmatch('[a-f0-9]+-[A-Z]{3}',ray) else '')
+              except Exception:
+                  print(label,'network or configuration error')
+              return False
+          check('profile','/api/login.kuboard.cn/v4/login-get-profile')
+          root='/k8s-api/'+quote(e['CLUSTER'],safe='')+'/apis/apps/v1/namespaces/explorer-testnet/deployments/ckb-explorer-rust-'
+          if not all(check(item,root+item) for item in ('api','blocksyncer','worker')):
+              raise SystemExit('Testnet read check failed')
+
   build:
-    if: github.repository == 'jiangxianliang007/ckb-explorer-backend'
+    if: startsWith(github.ref, 'refs/tags/') && github.repository == 'jiangxianliang007/ckb-explorer-backend'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -18,7 +84,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Require the deployed source tree
         id: source
@@ -27,7 +93,7 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v0\.0\.0-rc[0-9]+$ ]]
           base=9421d03fde6a673e8f28bff79487919a6460461d
-          [[ "$(git rev-parse HEAD^)" == "$base" ]]
+          git merge-base --is-ancestor "$base" HEAD
           git diff --quiet "$base" HEAD -- . ':(exclude).github/workflows/docker.yml'
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:sha-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
@@ -183,7 +249,7 @@ jobs:
                   print('report='+' | '.join(k+' '+v for k,v in states.items()),file=f)
   notify:
     needs: [build, deploy]
-    if: ${{ always() }}
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
