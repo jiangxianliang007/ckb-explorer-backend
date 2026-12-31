@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == jiangxianliang007/ckb-explorer-backend ]]
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$ ]] || exit 1
+          [[ "$GITHUB_REF_NAME" =~ ^v0\.0\.0-rc[0-9]+$ ]] || exit 1
           branch=ci-sandbox
           deadline=$((SECONDS + 1800))
           while true; do
@@ -76,6 +76,8 @@ jobs:
           e = os.environ
           match = re.fullmatch(r'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?', e['GITHUB_REF'])
           if not match: raise SystemExit('Invalid release ref')
+          if not re.fullmatch(r'v0\.0\.0-rc[0-9]+', e['GITHUB_REF_NAME']):
+              raise SystemExit('Sandbox accepts v0.0.0-rcN tags only')
           ns = 'explorer-ci-sandbox'
           tag = e['IMAGE_TAG']
           if tag != 'sha-'+e['GITHUB_SHA'][:7]:
